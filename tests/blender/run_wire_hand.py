@@ -9,6 +9,7 @@ blender --background --factory-startup --python tests/blender/run_wire_hand.py
 import json
 import math
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import bpy
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, solder, state, wires  # noqa: E402
+from kileido import apply, solder, state, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -30,33 +31,52 @@ def frames(snapshot):
     return b"".join(snapshot_frames(snapshot_from_jsonable(snapshot)))
 
 
-def coordinates(obj):
-    co = np.empty(len(obj.data.vertices) * 3, np.float64)
-    obj.data.vertices.foreach_get("co", co)
+@contextmanager
+def evaluated(obj):
+    """The mesh the object draws: its modifiers' (the wire's whole sweep, wire_paths), not its
+    own data's (only its lead's tube), in its footprint's frame."""
+    shown = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    try:
+        yield shown.to_mesh()
+    finally:
+        shown.to_mesh_clear()
+
+
+def points_of(mesh):
+    co = np.empty(len(mesh.vertices) * 3, np.float64)
+    mesh.vertices.foreach_get("co", co)
     return co.reshape(-1, 3)
 
 
+def coordinates(obj):
+    """The drawn mesh's points (n, 3), in its footprint's frame."""
+    with evaluated(obj) as mesh:
+        return points_of(mesh)
+
+
 def signed_volume(obj):
-    mesh = obj.data
-    mesh.calc_loop_triangles()
-    corners = np.empty(len(mesh.loop_triangles) * 3, np.int64)
-    mesh.loop_triangles.foreach_get("vertices", corners)
-    tris = coordinates(obj)[corners.reshape(-1, 3)]
+    with evaluated(obj) as mesh:
+        mesh.calc_loop_triangles()
+        corners = np.empty(len(mesh.loop_triangles) * 3, np.int64)
+        mesh.loop_triangles.foreach_get("vertices", corners)
+        tris = points_of(mesh)[corners.reshape(-1, 3)]
     return float(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])).sum() / 6)
 
 
 def closed(obj):
     counts = {}
-    for polygon in obj.data.polygons:
-        for edge in polygon.edge_keys:
-            counts[edge] = counts.get(edge, 0) + 1
-    return all(count == 2 for count in counts.values())
+    with evaluated(obj) as mesh:
+        for polygon in mesh.polygons:
+            for edge in polygon.edge_keys:
+                counts[edge] = counts.get(edge, 0) + 1
+    return bool(counts) and all(count == 2 for count in counts.values())
 
 
 def pieces():
+    """Each wire's conductor and jacket (its path curve aside: `wire_paths.find`)."""
     found = {}
     for obj in state.board.collection.all_objects:
-        if obj.get(wires.FOOTPRINT) is not None:
+        if obj.get(wires.FOOTPRINT) is not None and obj[wires.PIECE] not in (wire_paths.PATH, wire_paths.ROUTE):
             found[(obj.parent["kls_reference"], obj.parent["kls_pads"][obj[wires.PAD]][0], obj[wires.PIECE])] = obj
     return found
 
@@ -123,7 +143,7 @@ def main():
     scene.kileido_solder_reflowed = True
     snapshot = json.loads(FIXTURE.read_text(encoding="utf-8"))
     apply.load_frames(frames(snapshot))
-    before = {key: obj.data for key, obj in pieces().items()}
+    before = {key: (obj.data, coordinates(obj)) for key, obj in pieces().items()}
     assert len(before) == 20 and joints() == 8, (sorted(before), joints())  # KiCad's wire footprints' only
 
     # Before a click, the column says how to add one; then each clicked pad, and why it can take none
@@ -144,7 +164,8 @@ def main():
     wires.note_click(frame_of("TP1")["kls_id"])
     assert wires.clicked() is None
     wires.note_click(pad_id("TP1"))
-    offered = [entry for entry in drawn() if entry[0] == "operator" and entry[1] != "kileido.wire_save_look"]
+    offered = [entry for entry in drawn() if entry[0] == "operator"
+               and entry[1] not in ("kileido.wire_save_look", "kileido.wire_select")]  # (each wire's line)
     assert [(entry[1], entry[2]) for entry in offered] == [("kileido.wire_add", "Add a wire")], offered
     assert (offered[0][3].footprint_id, offered[0][3].pad_id) == ids("TP1")
     assert wires.add(*ids("TP2")) is None and wires.add(*ids("J1")) is None  # never one it does not offer
@@ -154,7 +175,11 @@ def main():
     assert bpy.ops.kileido.wire_add(footprint_id=ids("TP1")[0], pad_id=ids("TP1")[1]) == {"FINISHED"}
     found = pieces()
     assert {key for key in found if key not in before} == {("TP1", "1", "conductor"), ("TP1", "1", "jacket")}
-    assert all(found[key].data == before[key] for key in before)  # the other wires as they were
+    path = wire_paths.find(*ids("TP1"))  # and the path both are drawn along, on TP1
+    assert path is not None and path.parent == frame_of("TP1")
+    assert all(wire_paths.path_for(found[("TP1", "1", piece)]) == path for piece in ("conductor", "jacket"))
+    assert all(found[key].data == before[key][0] and np.array_equal(coordinates(found[key]), before[key][1])
+               for key in before)  # the other wires as they were
     assert math.isclose(across(found[("TP1", "1", "conductor")]), TP1_WIRE[0], rel_tol=0.02)
     jacket = coordinates(found[("TP1", "1", "jacket")])
     assert math.isclose(across(found[("TP1", "1", "jacket")]), TP1_WIRE[1], rel_tol=0.02)
@@ -180,11 +205,16 @@ def main():
     assert joints() == 11
 
     # Removed (its X): its wire and settings go, its pair's other wire back to Automatic and single
-    buttons = [entry for entry in drawn() if entry[0] == "operator" and entry[1] == "kileido.wire_remove"]
+    buttons = []
+    for key in (ids("TP1"), ids("J6", "1"), ids("J6", "2")):  # each in its box, chosen
+        assert bpy.ops.kileido.wire_select(footprint_id=key[0], pad_id=key[1]) == {"FINISHED"}
+        buttons += [entry for entry in drawn() if entry[0] == "operator" and entry[1] == "kileido.wire_remove"]
     assert len(buttons) == 3 and {(entry[3].footprint_id, entry[3].pad_id) for entry in buttons} == \
         {ids("TP1"), ids("J6", "1"), ids("J6", "2")}
     assert bpy.ops.kileido.wire_remove(footprint_id=ids("J6", "2")[0], pad_id=ids("J6", "2")[1]) == {"FINISHED"}
     assert wires.setting(*ids("J6", "2")) is None and ("J6", "2", "conductor") not in pieces()
+    gone = wire_paths.find(*ids("J6", "2"))  # its own path from before it twisted: parked (hidden, kept)
+    assert gone is None or (gone.get(wire_paths.PARKED) and not gone.visible_get())
     assert first().twist_partner == "AUTO" and wires.last_pair(*ids("J6", "1")) is None and joints() == 10
 
     # Kept with the board: a second snapshot builds the added wires again, as they were

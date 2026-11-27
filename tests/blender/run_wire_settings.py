@@ -81,6 +81,12 @@ def close(a, b, tol=1e-4):
     return all(math.isclose(x, y, abs_tol=tol) for x, y in zip(a, b))
 
 
+def choose(item, more=True):
+    """The Wires column's chosen wire (its line, as a click on it): `item`; More open."""
+    assert bpy.ops.kileido.wire_select(footprint_id=item.footprint_id, pad_id=item.pad_id) == {"FINISHED"}
+    bpy.context.scene.kileido_wire_more = more
+
+
 class FakeLayout:
     """Enough of bpy.types.UILayout to run the Wires column's draw headless: it logs each
     label and property with whether its row is active, and checks the property exists."""
@@ -100,7 +106,7 @@ class FakeLayout:
         assert name in data.bl_rna.properties, name
         self.log.append(("prop", name, self.active, data))
 
-    def operator(self, idname, **_):  # (each wire's Save look to My wires)
+    def operator(self, idname, **_):  # (each wire's line, its Save look to My wires)
         return type("Button", (), {})()
 
 
@@ -200,23 +206,32 @@ def main():
     assert principled["wire:jacket:#f56b0d"].inputs["Metallic"].default_value == 0.0
     apply.set_color_mode("FAB")
 
-    # The Wires column draws each wire's label, then its settings: insulation greyed while the
-    # footprint gives the wire (pad 2), a picker beside a custom colour (pad 1)
+    # The Wires column: every wire on a line of its own; the chosen one's settings in a box, its
+    # label first: the main ones, then (More) insulation (an AWG gauge's only: not while the
+    # footprint gives the wire, pad 2), finish and look; a picker beside a custom colour (pad 1)
+    choose(one)
     log = []
     kileido._draw_wires(FakeLayout(log), scene)
     drawn = [(entry[1], entry[2]) for entry in log if entry[0] == "prop" and entry[3] == one]
     # (Conductor: run_wire_strands.py; Look: run_wire_looks.py; Direction: run_wire_direction.py;
     # Twist with, and Twists per cm, a pair's, greyed while it does not twist: run_wire_pairs.py)
     # (Conductor greyed out for now, every conductor solid: no setting drawn, wires.STRANDS)
-    assert drawn == [("gauge", True), ("insulation", True), ("finish", True), ("colour", True),
-                     ("custom_colour", True), ("look", True), ("cable", True), ("direction", True), ("twist_with", True),
-                     ("twists_per_cm", False), ("length_mm", True), ("end", True)], drawn
+    assert drawn == [("gauge", True), ("colour", True), ("custom_colour", True), ("cable", True), ("direction", True),
+                     ("twist_with", True), ("twists_per_cm", False), ("length_mm", True), ("end", True),
+                     ("insulation", True), ("finish", True), ("look", True)], drawn
     assert ("label", "J1 pad 1 · BAT+", True) in log
+    assert not any(entry[0] == "prop" and entry[3] == two for entry in log)  # (one wire's box at a time)
+    choose(two)
+    log = []
+    kileido._draw_wires(FakeLayout(log), scene)
     drawn = [(entry[1], entry[2]) for entry in log if entry[0] == "prop" and entry[3] == two]
-    assert drawn == [("gauge", True), ("insulation", False), ("finish", True), ("colour", True),
-                     ("look", True), ("cable", True), ("direction", True), ("twist_with", True),
-                     ("twists_per_cm", False),
-                     ("length_mm", True), ("end", True)],         drawn
+    assert drawn == [("gauge", True), ("colour", True), ("cable", True), ("direction", True), ("twist_with", True),
+                     ("twists_per_cm", False), ("length_mm", True), ("end", True), ("finish", True),
+                     ("look", True)], drawn
+    choose(two, more=False)  # More closed: the main rows only
+    log = []
+    kileido._draw_wires(FakeLayout(log), scene)
+    assert [entry[1] for entry in log if entry[0] == "prop" and entry[3] == two][-1] == "end"
 
     # The other wire's own settings leave this one as it is
     others = meshes_except("2")
@@ -231,6 +246,7 @@ def main():
     # Gauge in red; 22 AWG (0.64 mm) fits
     assert wires.fit_note(two) == "Too thick for its hole: a 1.29 mm conductor in a 1.15 mm drill", wires.fit_note(two)
     assert wires.fit_note(one) is None
+    choose(two)
     log = []
     kileido._draw_wires(FakeLayout(log), scene)
     assert any(entry[0] == "label" and entry[1].startswith("Too thick for its hole") for entry in log), \

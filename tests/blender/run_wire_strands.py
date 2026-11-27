@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, nodes, solder, state, wires  # noqa: E402
+from kileido import apply, nodes, solder, state, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -201,6 +201,7 @@ def main():
     assert wires.footprint_gauge(found[("J1", "1")].parent, 0.9e-3) == 20
     assert wires.footprint_gauge(found[("J5", "1")].parent, 0.65e-3) == 24
     for key, obj in found.items():
+        assert wire_paths.path_for(obj) is None, key  # stranded: the classic tube, not drawn along a path
         values = inputs(obj)
         assert values["Count"] == 7 and "Cut" not in values, (key, values)
         assert math.isclose(values["Solid"], values["Strip"]), (key, values)  # pre-tinned: solid to the jacket
@@ -217,9 +218,10 @@ def main():
     tip = world(obj, axis(obj)[:1])[0]
     hug = float(np.median(np.hypot(*(joint[:, :2] - tip[:2]).T)[np.hypot(*(joint[:, :2] - tip[:2]).T) < 0.6e-3]))
     assert abs(hug - 0.45e-3) < 0.03e-3, hug
-    top = float(joint[:, 2].max())
+    low, top = float(joint[:, 2].min()), float(joint[:, 2].max())  # (either side: J1 may sit on the bottom)
     shape = drawn(obj)
-    inside = world(obj, shape["co"])[:, 2] < top
+    height = world(obj, shape["co"])[:, 2]
+    inside = (height > low) & (height < top)
     assert len(np.unique(shape["piece"][inside])) == 1
 
     # Bare copper: past the solder's reach up to the jacket, the outer ring of strands round a core
@@ -236,9 +238,10 @@ def main():
     assert outer == 6 and len(strands) == outer, (len(strands), tiles(values, total))
     assert shape["piece"].max() + 1 == len(strands) + 2 and caps_outward(shape)  # and the wicked part and the core
     # none of them where the solder is: the joint meets the round conductor only
-    lowest = float(world(obj, shape["co"][np.isin(shape["piece"], strands)])[:, 2].min())
+    heights = world(obj, shape["co"][np.isin(shape["piece"], strands)])[:, 2]
     joint = joint_near(obj, "THT")
-    assert lowest > float(joint[:, 2].max()), (lowest, float(joint[:, 2].max()))
+    within = (heights > float(joint[:, 2].min())) & (heights < float(joint[:, 2].max()))
+    assert not within.any(), (heights.min(), heights.max(), float(joint[:, 2].min()), float(joint[:, 2].max()))
     assert solder.last_build("THT")["joints"] == 8
 
     # The cut plane on: the conductor drawn just as it was (wires have no cross-section)
@@ -276,14 +279,16 @@ def main():
         assert solder.last_build("THT")["joints"] == 8 and solder.last_build("HAND")["joints"] == 2
     print("KLS_STRAND_VERTICES", json.dumps({" · ".join(key): value for key, value in counts.items()}))
 
-    # Solid: today's tube, the gauge's solid conductor, drawn as it is
+    # Solid: today's tube, the gauge's solid conductor, drawn as it is (a wire on its own: swept
+    # along its path; its mesh only the lead's, so the drawn tube read)
     item.gauge, item.insulation, item.finish, item.conductor = "AWG22", "UL1007", "TINNED", "SOLID"
     obj = conductors()[("J1", "1")]
     assert obj.modifiers.get(wires.STRANDS_MODIFIER) is None and wires.AXIS not in obj.data.attributes
-    co = np.empty(len(obj.data.vertices) * 3, np.float64)
-    obj.data.vertices.foreach_get("co", co)
-    assert np.allclose(2.0 * from_line(co.reshape(-1, 3), axis(obj)), wires.awg_diameter(22), rtol=0.02)
-    assert drawn(obj)["piece"].max() == 0
+    assert wire_paths.path_for(obj) is not None
+    shape = drawn(obj)
+    line = shape["co"].reshape(-1, wires.SIDES, 3).mean(axis=1)  # (its rings' middles)
+    assert np.allclose(2.0 * from_line(shape["co"], line), wires.awg_diameter(22), rtol=0.02)
+    assert shape["piece"].max() == 0
     assert solder.last_build("THT")["joints"] == 8 and solder.last_build("HAND")["joints"] == 2
     item.conductor = "STRANDED"
 

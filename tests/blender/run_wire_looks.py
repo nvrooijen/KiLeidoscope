@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, cut, focus, kicad_cli, shading, state, wire_libraries, wires  # noqa: E402
+from kileido import apply, cut, focus, kicad_cli, shading, state, wire_libraries, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -60,8 +60,31 @@ def make_library(path, roughness=0.6):
 
 
 def pieces():
+    """Every wire's conductor and jacket by (reference, pad number, piece); not their paths."""
     return {(obj.parent["kls_reference"], obj.parent["kls_pads"][obj[wires.PAD]][0], obj[wires.PIECE]): obj
-            for obj in state.board.collection.all_objects if obj.get(wires.FOOTPRINT) is not None}
+            for obj in state.board.collection.all_objects
+            if obj.get(wires.FOOTPRINT) is not None and obj.get(wires.PIECE) not in (wire_paths.PATH, wire_paths.ROUTE)}
+
+
+def evaluated(obj, read):
+    """`read(mesh)` of a wire object as drawn: its evaluated mesh (wire_paths' Geometry Nodes
+    sweep its lead's tube on along its path)."""
+    drawn = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = drawn.to_mesh()
+    try:
+        return read(mesh)
+    finally:
+        drawn.to_mesh_clear()
+
+
+def materials(obj):
+    """The materials a wire object is drawn in (their evaluated copies' originals): a jacket's
+    one; a tinned conductor's tin, then its bare copper past its stripped end."""
+    return evaluated(obj, lambda mesh: [material.original for material in mesh.materials])
+
+
+def material(obj):
+    return materials(obj)[0]
 
 
 def setting(reference, number="1"):
@@ -103,6 +126,8 @@ class FakeLayout:
 
 
 def drawn(item):
+    assert bpy.ops.kileido.wire_select(footprint_id=item.footprint_id, pad_id=item.pad_id) == {"FINISHED"}
+    bpy.context.scene.kileido_wire_more = True  # (the looks: under More)
     log = []
     kileido._draw_wires(FakeLayout(log), bpy.context.scene)
     return [entry[1] for entry in log if entry[0] == "prop" and entry[2] == item], log
@@ -120,7 +145,7 @@ def main():
     scene.kileido_solder_reflowed = True
     apply.load_frames(b"".join(snapshot_frames(snapshot_from_jsonable(
         json.loads(FIXTURE.read_text(encoding="utf-8"))))))
-    plain = {key: obj.data.materials[0] for key, obj in pieces().items()}
+    plain = {key: materials(obj) for key, obj in pieces().items()}
 
     # No library: Plain only, no Conductor look row
     one, two = setting("J1", "1"), setting("J1", "2")
@@ -136,20 +161,20 @@ def main():
     assert wire_libraries.looks("conductor") == [(SILVER, "Silver plated", LIBRARY)]
     assert [entry[1] for entry in wires._look_entries("jacket")] == ["Plain", f"PVC matte · {LIBRARY}"]
     rows, log = drawn(one)
-    assert rows.index("look") == rows.index("colour") + 1 == rows.index("conductor_look") - 1, rows
+    assert rows.index("end") < rows.index("look") == rows.index("conductor_look") - 1, rows  # (under More)
     assert any(entry[0] == "operator" and entry[1] == "kileido.wire_save_look" for entry in log)
 
     # PVC on both of J1's wires: one material for red and black, each wire's colour on its objects,
     # X-ray's stage in it, never the cut's
     one.look, two.look = PVC, PVC
     found = pieces()
-    look = found[("J1", "1", "jacket")].data.materials[0]
-    assert look.get("kls_wire_look") == PVC and look is found[("J1", "2", "jacket")].data.materials[0]
+    look = material(found[("J1", "1", "jacket")])
+    assert look.get("kls_wire_look") == PVC and look == material(found[("J1", "2", "jacket")])
     assert base_colour_linked(look) and focus.STEADY_NODE in look.node_tree.nodes  # X-ray, Transparent cases
     for number, colour in (("1", "red"), ("2", "black")):
         tint = found[("J1", number, "jacket")][wire_libraries.COLOUR_ATTRIBUTE]
         assert np.allclose(tuple(tint), (*shading.srgb_to_linear(wires.COLOURS[colour]), 1.0)), (number, tuple(tint))
-    assert all(found[key].data.materials[0] == plain[key] for key in found if key[0] != "J1" or key[2] != "jacket")
+    assert all(materials(found[key]) == plain[key] for key in found if key[0] != "J1" or key[2] != "jacket")
     scene.kileido_cut = True
     assert look not in cut.materials() and cut.NODE not in look.node_tree.nodes
     scene.kileido_cut = False
@@ -158,29 +183,35 @@ def main():
     apply.set_color_mode("FAB")
     assert base_colour_linked(look) and math.isclose(roughness(look), 0.6, rel_tol=1e-6)
 
-    # The jacket's UV map: U round it (0 to 1), V along it in metres from where it starts
-    jacket = found[("J1", "1", "jacket")]
-    uv = np.empty(len(jacket.data.loops) * 2, np.float32)
-    jacket.data.uv_layers[wire_libraries.UV_MAP].data.foreach_get("uv", uv)
-    uv = uv.reshape(-1, 2)
-    co = np.empty(len(jacket.data.vertices) * 3, np.float64)
-    jacket.data.vertices.foreach_get("co", co)
-    line = co.reshape(-1, wires.SIDES, 3)[:len(co) // (6 * wires.SIDES)].mean(axis=1)  # the outer wall's rings
+    # The jacket's UV map: U round it (0 to 1), V along it in metres from where it starts. Its
+    # wall's: the quads (a solid jacket's ends are n-gon caps, each on one V, with no U round)
+    def uv_and_points(mesh):
+        uv = np.empty(len(mesh.loops) * 2, np.float32)
+        mesh.uv_layers[wire_libraries.UV_MAP].data.foreach_get("uv", uv)
+        starts, totals = (np.empty(len(mesh.polygons), np.int64) for _ in range(2))
+        mesh.polygons.foreach_get("loop_start", starts)
+        mesh.polygons.foreach_get("loop_total", totals)
+        co = np.empty(len(mesh.vertices) * 3, np.float64)
+        mesh.vertices.foreach_get("co", co)
+        return uv.reshape(-1, 2)[(starts[totals == 4][:, None] + np.arange(4)).ravel()], co
+
+    uv, co = evaluated(found[("J1", "1", "jacket")], uv_and_points)
+    line = co.reshape(-1, wires.SIDES, 3).mean(axis=1)  # its rings (a solid jacket: no inner wall)
     length = float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum())
-    assert uv[:, 0].min() == 0.0 and uv[:, 0].max() == 1.0 and uv[:, 1].min() == 0.0
+    assert uv[:, 0].min() == 0.0 and uv[:, 0].max() == 1.0 and uv[:, 1].min() == 0.0, (uv[:, 0].max(), uv[:, 1].min())
     assert math.isclose(float(uv[:, 1].max()), length, rel_tol=1e-4), (float(uv[:, 1].max()), length)
 
     # A conductor look: the conductor drawn in it
     one.conductor_look = SILVER
     conductor = pieces()[("J1", "1", "conductor")]
-    silver = conductor.data.materials[0]
+    silver = material(conductor)
     assert silver.get("kls_wire_look") == SILVER
 
     # The library's file saved again: read anew, the wires drawn in the new material
     stale = look.name
     make_library(library, roughness=0.2)
     wire_libraries.refresh_all()
-    fresh = pieces()[("J1", "1", "jacket")].data.materials[0]
+    fresh = material(pieces()[("J1", "1", "jacket")])
     assert fresh.name != stale and math.isclose(roughness(fresh), 0.2, rel_tol=1e-6), roughness(fresh)
     assert stale not in bpy.data.materials  # the old read, no wire's any more, gone
     assert all(material.name in bpy.data.materials for material in state.board.materials.values())
@@ -188,22 +219,22 @@ def main():
     # The library gone: J1's wires drawn plain, their looks kept and said missing; back, its looks again
     wire_libraries.remove_library(LIBRARY)
     found = pieces()
-    assert found[("J1", "1", "jacket")].data.materials[0] == state.board.materials["wire:jacket:red"]
+    assert material(found[("J1", "1", "jacket")]) == state.board.materials["wire:jacket:red"]
     assert not any(material.get("kls_wire_look") for material in bpy.data.materials)  # unused: gone
     assert setting("J1", "1").look_key == PVC and wires.look_note(setting("J1", "1")).endswith("drawn plain")
     wire_libraries.add_library(LIBRARY, str(library))
-    assert pieces()[("J1", "1", "jacket")].data.materials[0].get("kls_wire_look") == PVC
+    assert material(pieces()[("J1", "1", "jacket")]).get("kls_wire_look") == PVC
     assert wires.look_note(setting("J1", "1")) is None
 
     # J2's jacket material saved to My wires (the column's button, any material): a look every wire
     # can take, listed first, and J2 takes it now
     j2 = pieces()[("J2", "1", "jacket")]
     assert bpy.ops.kileido.wire_save_look("EXEC_DEFAULT", footprint_id=j2[wires.FOOTPRINT], pad_id=j2[wires.PAD],
-                                          material=j2.data.materials[0].name, name="My red") == {"FINISHED"}
+                                          material=material(j2).name, name="My red") == {"FINISHED"}
     assert (folder / "my-wires" / "My red.blend").is_file()
     assert wire_libraries.looks("jacket")[0] == ("my|My red", "My red", wire_libraries.MY_WIRES)
     assert setting("J2").look_key == "my|My red"
-    assert pieces()[("J2", "1", "jacket")].data.materials[0].get("kls_wire_look") == "my|My red"
+    assert material(pieces()[("J2", "1", "jacket")]).get("kls_wire_look") == "my|My red"
     # ... a material of the user's own, saved for conductors: J4's conductor takes it
     brass = bpy.data.materials.new("Brass of my own")
     brass.use_nodes = True
@@ -212,11 +243,11 @@ def main():
                                           material=brass.name, name="Brass", kind="conductor") == {"FINISHED"}
     assert ("my|Brass", "Brass", wire_libraries.MY_WIRES) in wire_libraries.looks("conductor")
     assert setting("J4").conductor_look_key == "my|Brass" and setting("J4").look_key == ""
-    assert pieces()[("J4", "1", "conductor")].data.materials[0].get("kls_wire_look") == "my|Brass"
+    assert material(pieces()[("J4", "1", "conductor")]).get("kls_wire_look") == "my|Brass"
     assert bpy.ops.kileido.wire_save_look("EXEC_DEFAULT", footprint_id=j4[wires.FOOTPRINT], pad_id=j4[wires.PAD],
                                           material="No such material", name="X") == {"CANCELLED"}
     setting("J3").look = "my|My red"
-    mine = pieces()[("J3", "1", "jacket")].data.materials[0]
+    mine = material(pieces()[("J3", "1", "jacket")])
     assert mine.get("kls_wire_look") == "my|My red" and focus.STEADY_NODE in mine.node_tree.nodes
     assert focus.NODE not in mine.node_tree.nodes  # its stage once, not saved twice
     print("KLS_WIRE_LOOKS_OK")

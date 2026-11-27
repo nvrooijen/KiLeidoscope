@@ -151,6 +151,8 @@ def _end_snapshot():
         elif obj.get("kls_cosmetic_layer") is not None:
             if obj.get("kls_board_path") != board.board_path:
                 set_visible(obj, False)
+        elif obj.get("kls_wire_end_source") is not None:
+            continue  # a wire library's item placed on a wire: its mesh is the library's, shared (wires.py)
         elif obj.type == "MESH":
             obj.data.clear_geometry()
         else:

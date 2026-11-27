@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, solder, state, wires  # noqa: E402
+from kileido import apply, solder, state, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -38,46 +38,57 @@ def renamed(snapshot, names):
     return dict(snapshot, pads=[dict(pad, net=names.get(pad["net"], pad["net"])) for pad in snapshot["pads"]])
 
 
-def signed_volume(obj):
-    """The closed mesh's volume (m^3): positive when its faces turn outward."""
-    mesh = obj.data
-    co = coordinates(obj)
+def shown(obj):
+    """What a wire's object draws (its mesh as its modifiers leave it: the path's sweep), in its
+    footprint's frame: (points (n, 3), faces (vertex index tuples), triangles (m, 3))."""
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    co = np.empty(len(mesh.vertices) * 3, np.float64)
+    mesh.vertices.foreach_get("co", co)
+    faces = [tuple(polygon.vertices) for polygon in mesh.polygons]
     mesh.calc_loop_triangles()
     corners = np.empty(len(mesh.loop_triangles) * 3, np.int64)
     mesh.loop_triangles.foreach_get("vertices", corners)
-    tris = co[corners.reshape(-1, 3)]
+    evaluated.to_mesh_clear()
+    return co.reshape(-1, 3), faces, corners.reshape(-1, 3)
+
+
+def signed_volume(obj):
+    """The closed drawn mesh's volume (m^3): positive when its faces turn outward."""
+    co, _, corners = shown(obj)
+    tris = co[corners]
     return float(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])).sum() / 6)
 
 
 def closed(obj):
-    """Every edge of the mesh shared by exactly two faces."""
+    """Every edge of the drawn mesh shared by exactly two faces."""
     counts = {}
-    for polygon in obj.data.polygons:
-        for edge in polygon.edge_keys:
+    for face in shown(obj)[1]:
+        for edge in zip(face, face[1:] + face[:1]):
+            edge = tuple(sorted(edge))
             counts[edge] = counts.get(edge, 0) + 1
     return all(count == 2 for count in counts.values())
 
 
 def coordinates(obj):
-    co = np.empty(len(obj.data.vertices) * 3, np.float64)
-    obj.data.vertices.foreach_get("co", co)
-    return co.reshape(-1, 3)
+    return shown(obj)[0]
 
 
 def pieces():
+    """Every wire's pieces (not the paths they are drawn along) by (reference, pad number, piece)."""
     found = {}
     for obj in state.board.collection.all_objects:
-        if obj.get(wires.FOOTPRINT) is not None:
+        if obj.get(wires.FOOTPRINT) is not None and obj.get(wires.PIECE) not in (wire_paths.PATH, wire_paths.ROUTE):
             found[(obj.parent["kls_reference"], obj.parent["kls_pads"][obj[wires.PAD]][0], obj[wires.PIECE])] = obj
     return found
 
 
 def centres(jacket):
-    """A jacket's centre line in its footprint's frame: the middle of each ring of its outer
-    wall (the first half of its points, SIDES a ring)."""
+    """A jacket's centre line in its footprint's frame: the middle of each ring (SIDES a ring;
+    drawn solid, no inner wall)."""
     co = coordinates(jacket)
-    assert len(co) % (2 * wires.SIDES) == 0, len(co)
-    return co[:len(co) // 2].reshape(-1, wires.SIDES, 3).mean(axis=1)
+    assert len(co) % wires.SIDES == 0, len(co)
+    return co.reshape(-1, wires.SIDES, 3).mean(axis=1)
 
 
 def along(line):
@@ -126,14 +137,14 @@ def touching(run, other, outside):
 
 
 def apart(one, other, matrix=None):
-    """No face of one jacket mesh crosses one of the other's (`matrix`: the other's points into
+    """No face of one drawn jacket crosses one of the other's (`matrix`: the other's points into
     the one's frame)."""
     trees = []
     for obj, into in ((one, None), (other, matrix)):
-        co = coordinates(obj)
+        co, faces, _ = shown(obj)
         if into is not None:
             co = co @ into[:3, :3].T + into[:3, 3]
-        trees.append(BVHTree.FromPolygons(co.tolist(), [tuple(polygon.vertices) for polygon in obj.data.polygons]))
+        trees.append(BVHTree.FromPolygons(co.tolist(), faces))
     return not trees[0].overlap(trees[1])
 
 
@@ -185,6 +196,8 @@ class FakeLayout:
 
 
 def drawn(item):
+    assert bpy.ops.kileido.wire_select(footprint_id=item.footprint_id, pad_id=item.pad_id) == {"FINISHED"}
+    bpy.context.scene.kileido_wire_more = True
     log = []
     kileido._draw_wires(FakeLayout(log), bpy.context.scene)
     return [(entry[1], entry[2]) for entry in log if entry[0] == "prop" and entry[3] == item]
@@ -235,21 +248,25 @@ def main():
         assert np.ptp(centres(found[(reference, number, "jacket")])[:, 0]) < 1e-9, reference
     single = vertices(SINGLE)
 
-    # Length: the twisted run ends with the shorter wire; the longer one's twist eases out
-    # there and it runs on straight (along the frame's -Y). The shorter one is kept as it was
-    kept = {piece: found[("J1", "2", piece)].data for piece in ("conductor", "jacket")}
+    # Length: the twisted run ends with the shorter wire (the pair's one path is as long as it
+    # lets it be); the longer one runs on past there alone, untwisted and straight, for the rest
+    # of its own Length. The shorter one drawn as it was
+    kept = vertices((("J1", "2"),))
     one.length_mm = 60.0
     found = pieces()
-    assert all(found[("J1", "2", piece)].data == kept[piece] for piece in kept)
+    assert same(kept, vertices((("J1", "2"),)))
     pair, partner = pair_of("J1", "1"), pair_of("J1", "2")
-    assert pair["on"] and not partner["on"] and pair["end"] == partner["end"]
+    assert pair["end"] == partner["end"]
     a, b = centres(found[("J1", "1", "jacket")]), centres(found[("J1", "2", "jacket")])
     assert math.isclose(wires.STRIP_GAP_M + along(a), 60e-3, rel_tol=0.01), along(a)
+    assert math.isclose(wires.STRIP_GAP_M + along(b), 30e-3, rel_tol=0.01), along(b)
+    tail = a[a[:, 1] < b[-1, 1] + 1e-6]  # from beside the shorter one's cut end on: one straight line
+    assert len(tail) >= 2 and along(tail) > 25e-3, (len(tail), along(tail))
+    heading = (tail[-1] - tail[0]) / np.linalg.norm(tail[-1] - tail[0])
+    off = (tail - tail[0]) - np.outer((tail - tail[0]) @ heading, heading)
+    assert np.linalg.norm(off, axis=1).max() < 1e-6, np.linalg.norm(off, axis=1).max()
     touching(twisted_run(pair, a), b, OUTSIDE)
     assert closest(a, b).min() >= 0.98 * OUTSIDE
-    tail = a[a[:, 1] <= pair["start"] - pair["end"] - wires.UNWIND_M + 1e-9]
-    assert len(tail) >= 2 and np.ptp(tail[:, 0]) < 1e-6 and np.ptp(tail[:, 2]) < 1e-6, tail
-    assert a[-1, 1] < b[-1, 1] - 20e-3  # on past the shorter one's end
     assert solder.last_build("THT")["joints"] == 8
 
     # Twists per cm: one for the pair, both wires take it; fewer turns along the same run
@@ -296,12 +313,12 @@ def main():
     assert same(single, vertices(SINGLE))
     assert solder.last_build("THT")["joints"] == 8
 
-    # The Wires column: Look, Direction and Twist with after Colour, Twists per cm after them for a
-    # paired wire only, greyed while it does not twist
+    # The Wires column: Cable, Direction and Twist with after Colour, Twists per cm after them for a
+    # paired wire only, greyed while it does not twist (Look under More)
     rows = drawn(one)
     names = [name for name, _ in rows]
     assert names.index("twist_with") == names.index("direction") + 1 == names.index("cable") + 2 == \
-        names.index("look") + 3 == names.index("colour") + 4, rows
+        names.index("colour") + 3 < names.index("look"), rows
     assert ("twist_with", True) in rows and ("twists_per_cm", True) in rows, rows
     one.twist_with = "NONE"
     assert ("twists_per_cm", False) in drawn(two), drawn(two)
@@ -361,12 +378,20 @@ def main():
     touching(twisted_run(pair, a), b, 1.9e-3)
     assert closest(a, b).min() >= 0.98 * 1.9e-3
     assert apart(found[("J4", "1", "jacket")], found[("J5", "1", "jacket")], relative)
+    drawn_length = {}
     for reference, outside in (("J4", 2.1e-3), ("J5", 1.7e-3)):
         jacket = found[(reference, "1", "jacket")]
         assert coordinates(jacket)[:, 2].min() > -1e-6, reference  # on the board, not through it
-        assert math.isclose(along(centres(jacket)) + wires._ramp_length(*{"J4": (0.9e-3, 2.1e-3),
-                                                                         "J5": (0.65e-3, 1.7e-3)}[reference]),
-                            40e-3, rel_tol=0.01), reference
+        drawn_length[reference] = along(centres(jacket)) + wires._ramp_length(*{"J4": (0.9e-3, 2.1e-3),
+                                                                                "J5": (0.65e-3, 1.7e-3)}[reference])
+    # Both Lengths 40 mm, along the centre line from the pad's end: J5's way in is the longer,
+    # so their path is as long as J5's Length lets it be, and J4 runs on past J5's end alone,
+    # straight, by as much as its way in is shorter: both as long as their Length
+    lead = {reference: found[(reference, "1", "jacket")][wire_paths.LEAD] for reference in ("J4", "J5")}
+    assert lead["J5"] > lead["J4"], lead
+    for reference in ("J4", "J5"):
+        assert math.isclose(drawn_length[reference], 40e-3, rel_tol=0.01), drawn_length
+    assert math.isclose(found[("J4", "1", "jacket")][wire_paths.RUN_ON], lead["J5"] - lead["J4"], rel_tol=1e-3)
     assert all(closed(obj) and signed_volume(obj) > 0 for obj in found.values())
     assert solder.last_build("HAND")["joints"] == 2, solder.last_build("HAND")
     assert solder.last_build("THT")["joints"] == 8, solder.last_build("THT")
@@ -393,6 +418,7 @@ def main():
     assert j5.twist_partner == "AUTO" and one.twist_partner == j4_id
     assert all(pair_of(*key) is None for key in (("J4", "1"), ("J1", "1"), ("J1", "2"), ("J5", "1")))
     assert wires.twist_note(j4) and wires.twist_note(one) and not wires.twist_note(two)
+    drawn(one)
     log = []
     kileido._draw_wires(FakeLayout(log), bpy.context.scene)
     assert any(entry[0] == "label" and entry[1].startswith("Not twisted") for entry in log)

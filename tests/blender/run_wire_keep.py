@@ -2,7 +2,8 @@
 board around it: KiCad's models exported and bound again, a library part put in place of a
 footprint's model (part libraries), and a footprint moved, turned and renumbered in KiCad.
 
-On the wire test board with its KiCad file (tests/fixtures/wire_test.kicad_pcb, a copy of
+On the wire test board with its KiCad file (templates/kileidoscope-wires, the KiLeidoscope Wires
+template's board; a copy of
 _dev/boards/wire_test's), so kicad-cli exports KiCad's models: J6's pin header among them, a
 DNP part with wires added to its pads. Set KILEIDO_KICAD_CLI to KiCad 10's kicad-cli.
 
@@ -24,12 +25,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, kicad_cli, models, parts, solder, state, wires  # noqa: E402
+from kileido import apply, kicad_cli, models, parts, solder, state, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
 FIXTURE = ROOT / "tests" / "fixtures" / "wire_test.kicad_dump.json"
-BOARD_FILE = ROOT / "tests" / "fixtures" / "wire_test.kicad_pcb"
+BOARD_FILE = ROOT / "templates" / "kileidoscope-wires" / "kileidoscope-wires.kicad_pcb"  # (the template's)
 LIBRARY = "Test header library"
 HEADER = "PinHeader_1x02_P2.54mm_Vertical"
 MM = 0.001
@@ -89,20 +90,34 @@ def ids(reference, number="1"):
 
 
 def pieces():
-    """Every wire object by (footprint id, pad id, piece)."""
+    """Every wire object by (footprint id, pad id, piece): its conductor, its jacket and its
+    path (a wire's; a twisted pair's on its first wire, wire_paths)."""
     return {(obj[wires.FOOTPRINT], obj[wires.PAD], obj[wires.PIECE]): obj
             for obj in state.board.collection.all_objects if obj.get(wires.FOOTPRINT) is not None}
 
 
 def coordinates(obj):
-    co = np.empty(len(obj.data.vertices) * 3, np.float64)
-    obj.data.vertices.foreach_get("co", co)
+    """A wire object's points as drawn: a conductor's or jacket's evaluated mesh (its lead's
+    tube, swept on along its path by wire_paths' Geometry Nodes); a path's Bezier points and
+    their handles."""
+    if obj.type == "CURVE":
+        return np.array([tuple(vector) for point in obj.data.splines[0].bezier_points
+                         for vector in (point.co, point.handle_left, point.handle_right)])
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    try:
+        co = np.empty(len(mesh.vertices) * 3, np.float64)
+        mesh.vertices.foreach_get("co", co)
+    finally:
+        evaluated.to_mesh_clear()
+    assert len(co), obj.name  # (drawn: an empty mesh would compare equal to another empty one)
     return co.reshape(-1, 3)
 
 
 def built():
-    """Each wire object's key, points (in its footprint's frame) and place in the world."""
-    return {key: (obj[wires.KEY], coordinates(obj), np.array(obj.matrix_world)) for key, obj in pieces().items()}
+    """Each wire object's key (a path has none), points (in its footprint's frame) and place
+    in the world."""
+    return {key: (obj.get(wires.KEY), coordinates(obj), np.array(obj.matrix_world)) for key, obj in pieces().items()}
 
 
 SETTINGS = ("length_mm", "gauge", "insulation", "finish", "conductor", "colour", "direction", "twist_partner",
@@ -189,7 +204,11 @@ def main():
     header = [state.board.collection.all_objects[name] for name in state.board.model_objects_by_fp[j6]]
     assert header and all(obj.hide_get() and obj.hide_render for obj in header)
     before, kept = built(), settings()
-    assert len(before) == 26, sorted(before)  # 13 wires: KiCad's wire footprints' 10, 3 added
+    paths = [obj for key, obj in pieces().items() if key[2] == wire_paths.PATH]
+    assert len(before) - len(paths) == 26, sorted(before)  # 13 wires: KiCad's wire footprints' 10, 3 added
+    # ... and their paths: one a single wire or twisted pair (J1's, J6's, J7's, J8's): 9; J6 pad 2's
+    # own, made before it was twisted with pad 1, kept parked
+    assert len(paths) == 10 and [obj.name for obj in paths if obj.get(wire_paths.PARKED)] == ["J6 · wire 2 path"],         sorted((obj.name, obj.get(wire_paths.PARKED)) for obj in paths)
     joints = solder.last_build("THT")["joints"]
 
     # KiCad's models exported and bound again (Reset cache): every wire as it was
@@ -218,7 +237,7 @@ def main():
 
     # J6 moved 3 mm and turned a quarter in KiCad: its wires follow, built as they were; renumbered
     # J7: they take its name; nothing else changes
-    for change in ({"shift": 3_000_000}, {"quarter": True}, {"reference": "J9"}):
+    for change in ({"shift": 3_000_000}, {"quarter": True}, {"reference": "J10"}):  # (J9: the board's own)
         data = edit(data, j6, **change)
         start = {key: np.array(pieces()[key].matrix_world) for key in before if key[0] == j6}
         apply.load_frames(b"".join(snapshot_frames(snapshot_from_jsonable(data), board_path=str(BOARD_FILE))))
@@ -237,13 +256,18 @@ def main():
                 assert np.allclose(turn, ((0.0, -1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)), atol=1e-6), turn
         assert settings() == kept and solder.last_build("THT")["joints"] == joints, change
         assert wires.last_pair(j6, ids(frame["kls_reference"], "1")[1]) is not None, change
-    assert {obj.name for key, obj in pieces().items() if key[0] == j6} == {
-        f"J9 · wire {number} {piece}" for number in "12" for piece in ("conductor", "jacket")}
-    assert [label for label, _ in wires.listing() if label.startswith("J9 ")] == ["J9 pad 1 · +12V", "J9 pad 2 · RTN"]
+    assert {obj.name for key, obj in pieces().items() if key[0] == j6 and not obj.get(wire_paths.PARKED)} == {
+        f"J10 · wire {number} {piece}" for number in "12" for piece in ("conductor", "jacket")} | {
+        "J10 · wire 1 path"}  # (the pair's, on its first wire; a parked path is named when it is used again)
+    assert [label for label, _ in wires.listing() if label.startswith("J10 ")] == ["J10 pad 1 · +12V",
+                                                                                    "J10 pad 2 · RTN"]
     # J6's wires off again: its header drawn again
     for number in ("1", "2"):
-        wires.remove(*ids("J9", number))
-    assert frame_of("J9").get(wires.WIRED_DNP) == 0
+        wires.remove(*ids("J10", number))
+    assert frame_of("J10").get(wires.WIRED_DNP) == 0
+    left = [obj for key, obj in pieces().items() if key[0] == j6]  # their paths kept, hidden
+    assert len(left) == 2 and all(obj.get(wires.PIECE) == wire_paths.PATH and obj.get(wire_paths.PARKED) == 1
+                                  and obj.hide_get() and obj.hide_render for obj in left), [obj.name for obj in left]
     assert all(not state.board.collection.all_objects[name].hide_get() for name in state.board.model_objects_by_fp[j6])
     print("KLS_WIRE_KEEP_OK")
     kileido.unregister()

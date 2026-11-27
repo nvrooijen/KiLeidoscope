@@ -23,7 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, focus, kicad_cli, nodes, pick, shading, solder, state, wire_libraries, wires  # noqa: E402
+from kileido import (apply, focus, kicad_cli, nodes, pick, shading, solder, state,  # noqa: E402
+                     wire_libraries, wire_paths, wires)
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -110,9 +111,10 @@ def make_library(path):
 
 
 def pieces():
+    """The wires' pieces (their paths left out: curves, not what is drawn)."""
     found = {}
     for obj in state.board.collection.all_objects:
-        if obj.get(wires.FOOTPRINT) is not None:
+        if obj.get(wires.FOOTPRINT) is not None and obj[wires.PIECE] not in (wire_paths.PATH, wire_paths.ROUTE):
             key = (obj.parent["kls_reference"], obj.parent["kls_pads"][obj[wires.PAD]][0], obj[wires.PIECE])
             found.setdefault(key, []).append(obj)
     return found
@@ -123,17 +125,18 @@ def setting(reference, number="1"):
 
 
 def coordinates(obj):
-    co = np.empty(len(obj.data.vertices) * 3, np.float64)
-    obj.data.vertices.foreach_get("co", co)
+    """What the object draws (its modifiers': a wire's sweep along its path), in its footprint's frame."""
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    co = np.empty(len(mesh.vertices) * 3, np.float64)
+    mesh.vertices.foreach_get("co", co)
+    evaluated.to_mesh_clear()
     return co.reshape(-1, 3)
 
 
-def centres(obj, hollow=False):
-    """A tube's rings' middles in its footprint's frame (a hollow one's outer wall)."""
-    co = coordinates(obj)
-    if hollow:
-        co = co[:len(co) // 2]
-    return co.reshape(-1, wires.SIDES, 3).mean(axis=1)
+def centres(obj):
+    """A drawn wire's rings' middles in its footprint's frame."""
+    return coordinates(obj).reshape(-1, wires.SIDES, 3).mean(axis=1)
 
 
 def across(obj):
@@ -202,15 +205,17 @@ def main():
     for core, number in ((1, "1"), (2, "2")):
         jacket = found[("J1", number, "jacket")][0]
         assert math.isclose(across(jacket), CORE, rel_tol=0.02), (number, across(jacket))
-        line = centres(jacket, hollow=True)
+        line = centres(jacket)
         attach = place @ np.array(((core - 1.5) * PITCH, -STUB, 0.0, 1.0))
         assert np.allclose(line[-1], attach[:3], atol=1e-6), (number, line[-1], attach[:3])
         last = (line[-1] - line[-2]) / np.linalg.norm(line[-1] - line[-2])
         assert float(last @ ahead) > 0.999, (number, last, ahead)
+        # its conductor through the attach point and on wire_paths.STUB_M past it (its cut end shows)
         conductor = centres(found[("J1", number, "conductor")][0])
-        assert np.allclose(conductor[-1], attach[:3], atol=1e-6)
+        assert np.linalg.norm(conductor - attach[:3], axis=1).min() < 1e-6, (number, conductor[-2:], attach[:3])
+        assert math.isclose(np.linalg.norm(conductor[-1] - attach[:3]), wire_paths.STUB_M, rel_tol=0.01)
     # the two wires never through each other on their way in (they touch at the mouth)
-    first, second = (centres(found[("J1", number, "jacket")][0], hollow=True) for number in "12")
+    first, second = (centres(found[("J1", number, "jacket")][0]) for number in "12")
     apart = np.linalg.norm(first[:, None, :] - second[None, :, :], axis=2).min()
     assert apart > 0.99 * CORE, apart
     assert solder.last_build("THT")["joints"] == joints  # the model holds no joint
@@ -241,15 +246,20 @@ def main():
     assert set(bpy.context.selected_objects) >= {*found[("J1", "1", "conductor")], *found[("J1", "1", "jacket")],
                                                  *found[("J1", "1", wires.MODEL)]}
 
-    # J2 has one wire: the 2-core cable says so, and J2 stays a single wire
+    # J2 has one wire: the 2-core cable drawn all the same, its wire core 1, core 2 without one
+    # (grey: the cable gives no colours)
     setting("J2").cable = CABLE
-    assert wires.cable_note(setting("J2")).endswith("has 2 cores; J2 has 1 wire: single wires"), \
-        wires.cable_note(setting("J2"))
-    assert ("J2", "1", wires.MODEL) not in pieces() and not wires.cabled(setting("J2"))
+    assert wires.cabled(setting("J2")) and wires.cable_note(setting("J2")).startswith("A core of cable")
+    placed = pieces()[("J2", "1", wires.MODEL)]
+    spare = next(obj for obj in placed if obj.get(wire_libraries.CORE) == 2)
+    grey = (*shading.srgb_to_linear(wires._jacket_srgb("grey")), 1.0)
+    assert np.allclose(spare[wire_libraries.COLOUR_ATTRIBUTE], grey, atol=1e-5)
     setting("J2").cable = "NO_CABLE"
-    # J1 with a 3-core cable, or one whose model marks no attach point for core 2: single wires
+    assert ("J2", "1", wires.MODEL) not in pieces()
+    # J1 with a 3-core cable whose model marks no attach point for core 3, or one without core 2's:
+    # single wires, said so
     setting("J1").cable = THREE
-    assert wires.cable_note(setting("J1")).endswith("has 3 cores; J1 has 2 wires: single wires")
+    assert wires.cable_note(setting("J1")).endswith("its model marks no attach point for core 3: single wires")
     assert ("J1", "1", wires.MODEL) not in pieces() and not wires.cabled(setting("J1"))
     setting("J1").cable = NO_ATTACH
     assert wires.cable_note(setting("J1")).endswith("its model marks no attach point for core 2: single wires")

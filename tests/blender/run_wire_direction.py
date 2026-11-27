@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, solder, state, wires  # noqa: E402
+from kileido import apply, solder, state, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -31,48 +31,64 @@ def frames(snapshot):
     return b"".join(snapshot_frames(snapshot_from_jsonable(snapshot)))
 
 
-def coordinates(obj):
-    co = np.empty(len(obj.data.vertices) * 3, np.float64)
-    obj.data.vertices.foreach_get("co", co)
-    return co.reshape(-1, 3)
-
-
-def signed_volume(obj):
-    """The closed mesh's volume (m^3): positive when its faces turn outward."""
-    mesh = obj.data
+def shown(obj):
+    """What a wire's object draws (its mesh as its modifiers leave it: the path's sweep), in its
+    footprint's frame: (points (n, 3), faces (vertex index tuples), triangles (m, 3))."""
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    co = np.empty(len(mesh.vertices) * 3, np.float64)
+    mesh.vertices.foreach_get("co", co)
+    faces = [tuple(polygon.vertices) for polygon in mesh.polygons]
     mesh.calc_loop_triangles()
     corners = np.empty(len(mesh.loop_triangles) * 3, np.int64)
     mesh.loop_triangles.foreach_get("vertices", corners)
-    tris = coordinates(obj)[corners.reshape(-1, 3)]
+    evaluated.to_mesh_clear()
+    return co.reshape(-1, 3), faces, corners.reshape(-1, 3)
+
+
+def coordinates(obj):
+    return shown(obj)[0]
+
+
+def signed_volume(obj):
+    """The closed drawn mesh's volume (m^3): positive when its faces turn outward."""
+    co, _, corners = shown(obj)
+    tris = co[corners]
     return float(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])).sum() / 6)
 
 
 def closed(obj):
-    """Every edge of the mesh shared by exactly two faces."""
+    """Every edge of the drawn mesh shared by exactly two faces."""
     counts = {}
-    for polygon in obj.data.polygons:
-        for edge in polygon.edge_keys:
+    for face in shown(obj)[1]:
+        for edge in zip(face, face[1:] + face[:1]):
+            edge = tuple(sorted(edge))
             counts[edge] = counts.get(edge, 0) + 1
     return all(count == 2 for count in counts.values())
 
 
 def pieces():
+    """Every wire's pieces (not the paths they are drawn along) by (reference, pad number, piece)."""
     found = {}
     for obj in state.board.collection.all_objects:
-        if obj.get(wires.FOOTPRINT) is not None:
+        if obj.get(wires.FOOTPRINT) is not None and obj.get(wires.PIECE) not in (wire_paths.PATH, wire_paths.ROUTE):
             found[(obj.parent["kls_reference"], obj.parent["kls_pads"][obj[wires.PAD]][0], obj[wires.PIECE])] = obj
     return found
 
 
 def line(obj):
-    """A conductor's centre line in its footprint's frame: the middle of each of its rings."""
+    """A drawn conductor's or jacket's centre line in its footprint's frame: the middle of each
+    of its rings (a jacket drawn solid: no inner wall)."""
     return coordinates(obj).reshape(-1, wires.SIDES, 3).mean(axis=1)
 
 
-def jacket_line(obj):
-    """A jacket's centre line: the middle of each ring of its outer wall (the first half of its points)."""
-    co = coordinates(obj)
-    return co[:len(co) // 2].reshape(-1, wires.SIDES, 3).mean(axis=1)
+def lead_rings(obj):
+    """How many of a wire piece's drawn rings are its lead's (the rest: along its path): its
+    mesh's rings marked for the path's sweep (wire_paths.AXIS_START)."""
+    marks = obj.data.attributes[wire_paths.AXIS_START].data
+    firsts = np.zeros(len(marks), bool)
+    marks.foreach_get("value", firsts)
+    return int(firsts.sum())
 
 
 def along(points):
@@ -80,9 +96,10 @@ def along(points):
 
 
 def through_length(conductor):
-    """A through wire's length as its Length counts it: along its centre line from the board's face."""
+    """A through wire's length as its Length counts it: along its centre line from the board's
+    face, up to its jacket's end (the conductor runs wire_paths.STUB_M on past it: its cut end)."""
     centres = line(conductor)
-    return along(centres) - (centres[1, 2] - centres[0, 2]) + centres[1, 2]
+    return along(centres) - (centres[1, 2] - centres[0, 2]) + centres[1, 2] - wire_paths.STUB_M
 
 
 def heading(points):
@@ -142,17 +159,20 @@ def main():
     kept(start)  # back on KiCad's way: the very meshes it had
 
     # A strain relief's way is fixed by its holes: past them it turns on the level, in a bend of
-    # 3 x its outside, and runs on; just as long
+    # 3 x its outside, and runs on; just as long. (Its lead is drawn as its mesh's rings, then
+    # its path's: the bend joins the lead, BEND_STEPS more rings before the path)
     relief = settings("J2")
-    before = line(pieces()[("J2", "1", "conductor")])
+    conductor = pieces()[("J2", "1", "conductor")]
+    before, holes = line(conductor), lead_rings(conductor)
     relief.direction = math.radians(-90.0)
     found = pieces()
     centres = line(found[("J2", "1", "conductor")])
-    assert np.allclose(centres[:len(before) - 1], before[:-1], atol=1e-9)  # its way through the holes
-    bend = centres[len(before) - 1:-1]
-    assert len(bend) == wires.BEND_STEPS and np.ptp(bend[:, 2]) < 1e-9  # level
+    assert np.allclose(centres[:holes], before[:holes], atol=1e-9)  # its way through the holes
+    assert lead_rings(found[("J2", "1", "conductor")]) == holes + wires.BEND_STEPS
+    bend = centres[holes:holes + wires.BEND_STEPS]
+    assert np.ptp(bend[:, 2]) < 1e-9  # level
     radius = wires.BEND_TIMES_OD * 2.1e-3
-    middle = centres[len(before) - 2, :2] + (-radius, 0.0)  # a right turn: round a centre on its right (-X)
+    middle = centres[holes - 1, :2] + (-radius, 0.0)  # a right turn: round a centre on its right (-X)
     assert np.allclose(np.linalg.norm(bend[:, :2] - middle, axis=1), radius, rtol=1e-6)
     way, rise = heading(centres)
     assert np.allclose(way, turned(-90.0), atol=1e-6) and rise < 1e-9, (way, rise)
@@ -164,9 +184,9 @@ def main():
     flat.direction = math.radians(45.0)
     found = pieces()
     jacket = found[("J4", "1", "jacket")]
-    centres = jacket_line(jacket)
+    centres = line(jacket)
     way, rise = heading(centres)
-    assert np.allclose(way, turned(45.0), atol=1e-6) and rise < 1e-9, (way, rise)
+    assert np.allclose(way, turned(45.0), atol=1e-4) and rise < 1e-9, (way, rise)  # (float32 over a short step)
     assert coordinates(jacket)[:, 2].min() > -1e-6  # on the board, not through it
     assert math.isclose(along(centres) + wires._ramp_length(*J4_WIRE), flat.length_mm * 1e-3, rel_tol=0.005)
     kept(start, "J2", "J4")

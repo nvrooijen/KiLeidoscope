@@ -69,6 +69,26 @@ collection's origin, the item round it, its +Z up; KiLeidoscope places them wher
 reaches the distance set (Along at), turned with it. "fits" (mm, optional): the outsides of
 the wire or cable it takes. A "case" or "cover" role fades with Transparent jackets.
 
+And housings (API_VERSION 5): a board-end item, plugged onto a board connector (a crimp
+housing on a pin header), the wires starting from its contacts instead of soldered into
+pads, listed under "housings":
+
+    {"housings": [{"name": "2.54 mm 3-way socket", "collection": "Housing_1x03",
+                   "mates": ["PinHeader_1x03_P2.54mm_Vertical"], "conductor": 0.48,
+                   "outside": 0.99, "jacket": 3.5, "strip": 2.5, "cable": "3-way bonded ribbon"}]}
+
+"collection": modelled in the footprint's own frame, as a part's model: KiCad's footprint
+origin at the collection's origin, X along KiCad's X, Y against KiCad's Y, Z up from the
+board's face, the housing where it sits once plugged on. In it, an Empty for each contact
+with ATTACH its pad's number (1, 2, ...): where that pad's wire leaves the housing, straight
+up (along the footprint's +Z); a pad without one gets no wire. "mates": the footprints it
+plugs onto, by name (as parts match: the library part of KiCad's id dropped). "conductor",
+"outside" (mm): its wires'. "jacket" (mm, 0 without): the jacket's way on down into the
+housing below the attach point; "strip" (mm): the bare conductor's on from there into the
+contact. "cable" (optional): a cable of the same library the wires run into once plugged (the
+user can change it). The Wires tab offers it on a clicked footprint it mates with (Plug in);
+a "case" or "cover" role fades with Transparent jackets.
+
 Another add-on reaches this module without knowing how KiLeidoscope was loaded:
 
     import sys
@@ -78,7 +98,7 @@ Another add-on reaches this module without knowing how KiLeidoscope was loaded:
 
 For other add-ons, public and kept stable: `add_library`, `has_library`, `remove_library`,
 `refresh_all`, INDEX, COLOUR_ATTRIBUTE, UV_MAP and API_VERSION, and the index's keys above
-(API_VERSION 1: looks; 2: ends; 3: cables; 4: a cable's Path, along items).
+(API_VERSION 1: looks; 2: ends; 3: cables; 4: a cable's Path, along items; 5: housings).
 Versions only add: what is here stays, and API_VERSION counts what was added.
 """
 
@@ -92,7 +112,7 @@ import bpy
 
 from . import focus, settings, state
 
-API_VERSION = 4  # 1: looks; 2: end items; 3: cables; 4: a cable's Path, along items
+API_VERSION = 5  # 1: looks; 2: end items; 3: cables; 4: a cable's Path, along items; 5: housings
 MODULE_ALIAS = "kileidoscope_wires"  # the name other add-ons look this module up by
 INDEX = "kls_wire_index"  # a library .blend's index: a text datablock of JSON
 COLOUR_ATTRIBUTE = "kls_wire_colour"  # on a wire's objects: its jacket colour (linear RGBA), for a look to read
@@ -106,7 +126,8 @@ _FILE_UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _added = {}  # name -> {"name", "blend"}: the libraries add-ons gave, in order
 _indexes = {}  # .blend path -> (modified, {"looks": [entries], "ends": [entries]})
 END = "kls_wire_end"  # on an end item's or a cable's collection appended into this file: its key
-ATTACH = "kls_wire_attach"  # on a cable model's Empty: the core whose board wire joins it there (1, 2, ...)
+ATTACH = "kls_wire_attach"  # on a cable model's Empty: the core whose board wire joins it there (1, 2, ...);
+#                              on a housing's: the pad whose wire leaves it there
 CORE = "kls_wire_core"  # on a cable model's object: the core whose wire's colour it takes
 MM = 1e-3
 _problems = {}  # library key -> what is wrong with it, for the Wires tab
@@ -247,7 +268,17 @@ def _read_index(blend):
                       f"a number)")
         else:
             along.append(item)
-    _indexes[blend] = (modified, {"looks": looks, "ends": ends, "cables": cables, "along": along})
+    housings = []
+    for entry in found.get("housings", ()) if isinstance(found, dict) and isinstance(found.get("housings"), list) \
+            else ():
+        item = _housing_entry(entry, collections)
+        if item is None:
+            state.log(f"wire library {blend}: housing {entry!r} passed over (no such collection, no footprint it "
+                      f"mates with, or a size not a number)")
+        else:
+            housings.append(item)
+    _indexes[blend] = (modified, {"looks": looks, "ends": ends, "cables": cables, "along": along,
+                                  "housings": housings})
     return _indexes[blend][1]
 
 
@@ -278,6 +309,29 @@ def _cable_entry(entry, collections):
             pairs.append(((one, two), 1.0 / lay))
     return {"name": entry["name"], "collection": collection, "cores": cores, "conductor": conductor,
             "outside": outside, "length": length, "colours": colours, "pairs": pairs}
+
+
+def _housing_entry(entry, collections):
+    """An index's housing entry as KiLeidoscope keeps it (lengths in metres), or None."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]:
+        return None
+    collection = entry.get("collection", entry["name"])
+    mates = entry.get("mates")
+    mates = [str(name).rpartition(":")[2] for name in mates if str(name)] if isinstance(mates, list) else []
+    if not isinstance(collection, str) or collection not in collections or not mates:
+        return None
+    try:
+        conductor, outside = float(entry["conductor"]) * MM, float(entry["outside"]) * MM
+        strip = max(float(entry.get("strip", 0.0)) * MM, 0.0)
+        jacket = max(float(entry.get("jacket", 0.0)) * MM, 0.0)
+    except (TypeError, ValueError, KeyError):
+        return None
+    if not 0 < conductor < outside:
+        return None
+    cable = entry.get("cable")
+    return {"name": entry["name"], "collection": collection, "mates": mates, "conductor": conductor,
+            "outside": outside, "strip": strip, "jacket": jacket,
+            "cable": cable if isinstance(cable, str) and cable else None}
 
 
 def _along_entry(entry, collections):
@@ -388,6 +442,34 @@ def along_item(key):
     """An along item by its key: (its entry, its collection appended into this file, as an
     end item's is); None when its library or it is gone."""
     found = _find(key, "along")
+    if found is None:
+        return None
+    blend, entry = found
+    held = _append_collection(blend, entry["collection"], key)
+    return (entry, held) if held is not None else None
+
+
+def housings(footprint=None):
+    """Every library's housings, My wires first: [(key, name, library name, its entry)]; with
+    `footprint` (a footprint's name, or KiCad's id for it), those that plug onto it."""
+    footprint = None if footprint is None else str(footprint).rpartition(":")[2]
+    found = []
+    for row in listing():
+        try:
+            for blend in _blends(row["path"]):
+                for entry in _read_index(blend)["housings"]:
+                    if footprint is None or footprint in entry["mates"]:
+                        found.append((SEPARATOR.join((row["key"], entry["name"])), entry["name"], row["name"], entry))
+            _problems.pop(row["key"], None)
+        except (OSError, RuntimeError) as error:
+            _problems[row["key"]] = f"Cannot be read: {error}"
+    return found
+
+
+def housing(key):
+    """A housing by its key: (its entry, its collection appended into this file, as an end
+    item's is); None when its library or it is gone."""
+    found = _find(key, "housings")
     if found is None:
         return None
     blend, entry = found

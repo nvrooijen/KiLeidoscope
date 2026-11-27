@@ -1,9 +1,9 @@
-"""Headless Blender checks of a cable's path and along items with Bend by hand (wire_paths.py,
-wire_libraries.py API 4): J1's cable gets a path from its mouth, its model's Geometry Nodes
-"Path" set to it and "Length" its length; Cable length typed stretches it, the path shaped
-sets Cable length. A library's along item (a sleeve) sits Along at along J2's path, turned
-with it, and follows the path as it is shaped; on the cable's path too. The switch off: no
-along items, the model straight again. The solder unchanged throughout.
+"""Headless Blender checks of a cable's path and along items (wire_paths.py, wire_libraries.py
+API 4): J1's cable gets a path from its mouth, its model's Geometry Nodes "Path" set to it
+and "Length" its length; Cable length typed stretches it, the path shaped sets Cable length.
+A library's along item (a sleeve) sits Along at along J2's path, turned with it, and follows
+the path as it is shaped; on the cable's path too. Along None: no along item. The solder
+unchanged throughout.
 
 blender --background --factory-startup --python tests/blender/run_wire_along.py
 """
@@ -147,9 +147,6 @@ def main():
     wire_libraries.add_library(LIBRARY, str(make_library(folder / "along.blend")))
     assert wire_libraries.API_VERSION >= 4
     assert [(key, name) for key, name, _, _ in wire_libraries.along_items()] == [(SLEEVE, "Test sleeve")]
-    # No Along rows without Bend by hand
-    assert wires.along_rows(setting("J2")) == ()
-    scene.kileido_wires_bendable = True
     j2 = setting("J2")
     j2.length_mm = 80.0
     assert wires.along_rows(j2) == (("along", "Along"), ("along_mm", "Along at (mm)"))
@@ -177,8 +174,9 @@ def main():
     one = setting("J1", "1")
     one.cable = CABLE
     route = wire_paths.find(one.footprint_id, one.pad_id, wire_paths.ROUTE)
-    before = wire_paths.find(one.footprint_id, one.pad_id)  # (its pair's path from before: parked, its cores not bent)
-    assert route is not None and (before is None or before.get(wire_paths.PARKED))
+    assert route.get(wire_paths.MOUTH) is not None  # (from the start: its first drag moves the mouth)
+    way_in = wire_paths.find(one.footprint_id, one.pad_id)  # (its first core's own path, into the model)
+    assert route is not None and way_in is not None and way_in != route and not way_in.get(wire_paths.PARKED)
     sheath = next(obj for obj in pieces()[("J1", "1", wires.MODEL)] if obj.modifiers)
     assert input_value(sheath, "Path") == route
     assert math.isclose(input_value(sheath, "Length"), 120e-3, rel_tol=1e-6)
@@ -194,6 +192,38 @@ def main():
     route.data.update_tag()
     wire_paths._sync()
     assert math.isclose(setting("J1", "2").cable_length_mm * 1e-3, wire_paths.length_of(route), rel_tol=1e-6)
+    # its start dragged (by hand): the mouth goes there, its cores routed into it again, the first
+    # core's Length to it
+    way_in = wire_paths.find(one.footprint_id, one.pad_id)
+    end_before = np.array(way_in.data.splines[0].bezier_points[-1].co)
+    length_before = setting("J1", "1").length_mm
+    point = route.data.splines[0].bezier_points[0]
+    shift = Vector((4e-3, -3e-3, 5e-3))
+    point.co, point.handle_left, point.handle_right = (point.co + shift, point.handle_left + shift,
+                                                       point.handle_right + shift)
+    route.data.update_tag()
+    wire_paths._sync()
+    start, heading = wire_paths.start_of(route)
+    sheath = next(obj for obj in pieces()[("J1", "1", wires.MODEL)] if obj.modifiers)
+    assert np.allclose(np.array(sheath.matrix_basis)[:3, 3], start, atol=1e-7), (sheath.matrix_basis, start)
+    assert np.allclose(np.array(sheath.matrix_basis)[:3, 1], heading, atol=1e-6)
+    way_in = wire_paths.find(one.footprint_id, one.pad_id)
+    end_after = np.array(way_in.data.splines[0].bezier_points[-1].co)
+    assert np.allclose(end_after - end_before, np.array(shift), atol=1e-6), (end_after - end_before, shift)
+    assert abs(setting("J1", "1").length_mm - length_before) > 0.5, (length_before, setting("J1", "1").length_mm)
+    # open in Edit Mode, a path is left as it is (writing it there can crash Blender); out of it,
+    # Cable length typed meanwhile takes effect
+    for obj in bpy.context.selected_objects:
+        obj.select_set(False)
+    route.select_set(True)
+    bpy.context.view_layer.objects.active = route
+    bpy.ops.object.mode_set(mode="EDIT")
+    before = wire_paths.length_of(route)
+    setting("J1", "1").cable_length_mm = 70.0
+    assert math.isclose(wire_paths.length_of(route), before, rel_tol=1e-9)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    wire_paths._sync()
+    assert math.isclose(wire_paths.length_of(route), 70e-3, rel_tol=1e-6), wire_paths.length_of(route)
     # a sleeve on the cable, 30 mm from its mouth
     one = setting("J1", "1")
     assert wires.along_rows(one)  # (the cable's first core owns its path)
@@ -202,12 +232,13 @@ def main():
     check_sleeve(pieces()[("J1", "1", wires.ALONG)], route, 30e-3)
     assert solder.last_build("THT")["joints"] == joints
 
-    # The switch off: no along items; the model straight (Path empty), its Length the cable's
-    scene.kileido_wires_bendable = False
+    # Along None: no along items; the model still along its path
+    for item in (setting("J1", "1"), setting("J2")):
+        item.along = wires.NO_ALONG
     found = pieces()
     assert not any(key[2] == wires.ALONG for key in found)
     sheath = next(obj for obj in found[("J1", "1", wires.MODEL)] if obj.modifiers)
-    assert input_value(sheath, "Path") is None
+    assert input_value(sheath, "Path") == route
     assert solder.last_build("THT")["joints"] == joints
     print("KLS_WIRE_ALONG_OK")
     kileido.unregister()

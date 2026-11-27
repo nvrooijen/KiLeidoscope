@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, focus, kicad_cli, pick, solder, state, wire_libraries, wires  # noqa: E402
+from kileido import apply, focus, kicad_cli, pick, solder, state, wire_libraries, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -69,9 +69,10 @@ def make_library(path):
 
 
 def pieces():
+    """The board's wires' objects by (reference, pad number, piece), their paths left out."""
     found = {}
     for obj in state.board.collection.all_objects:
-        if obj.get(wires.FOOTPRINT) is not None:
+        if obj.get(wires.FOOTPRINT) is not None and obj.get(wires.PIECE) != wire_paths.PATH:
             key = (obj.parent["kls_reference"], obj.parent["kls_pads"][obj[wires.PAD]][0], obj[wires.PIECE])
             found.setdefault(key, []).append(obj)
     return found
@@ -81,14 +82,39 @@ def setting(reference, number="1"):
     return next(item for label, item in wires.listing() if label.startswith(f"{reference} pad {number} "))
 
 
-def centres(obj, hollow=False):
-    """A tube's rings' middles in its footprint's frame (a hollow one's outer wall)."""
-    co = np.empty(len(obj.data.vertices) * 3, np.float64)
-    obj.data.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3)
-    if hollow:
-        co = co[:len(co) // 2]
+def drawn(obj):
+    """`obj`'s vertices as drawn (its modifiers applied: a wire's path sweep, an end item's
+    placing along it), in its own coordinates."""
+    shown = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = shown.to_mesh()
+    try:
+        co = np.empty(len(mesh.vertices) * 3, np.float64)
+        mesh.vertices.foreach_get("co", co)
+    finally:
+        shown.to_mesh_clear()
+    return co.reshape(-1, 3)
+
+
+def centres(obj):
+    """A wire's drawn tube's rings' middles in its footprint's frame (a jacket swept along its
+    path is solid: one wall)."""
+    co = drawn(obj)
+    assert len(co) % wires.SIDES == 0, (obj.name, len(co))
     return co.reshape(-1, wires.SIDES, 3).mean(axis=1)
+
+
+def place(obj):
+    """An end item's object's origin and +Y in its footprint's frame, as drawn: its drawn
+    vertices fitted to its own mesh's (a wire along a path: placed by its modifier, its
+    matrix_basis identity; a twisted pair's: by its matrix_basis)."""
+    local = np.empty(len(obj.data.vertices) * 3, np.float64)
+    obj.data.vertices.foreach_get("co", local)
+    local = local.reshape(-1, 3)
+    basis = np.array(obj.matrix_basis)
+    shown = drawn(obj) @ basis[:3, :3].T + basis[:3, 3]
+    fit, *_ = np.linalg.lstsq(np.column_stack((local, np.ones(len(local)))), shown, rcond=None)
+    assert np.allclose(np.column_stack((local, np.ones(len(local)))) @ fit, shown, atol=1e-8), obj.name  # moved whole
+    return fit[3], fit[1]
 
 
 def through_length(line):
@@ -131,10 +157,10 @@ def main():
     ahead = (tip - at) / np.linalg.norm(tip - at)
     assert math.isclose(float(np.linalg.norm(tip - at)), STRIP, rel_tol=1e-6)
     for obj in ends:
-        place = np.array(obj.matrix_basis)
-        assert np.allclose(place[:3, 3], at, atol=1e-9), (obj.name, place[:3, 3], at)
-        assert np.allclose(place[:3, 1], ahead, atol=1e-6), (obj.name, place[:3, 1], ahead)
-    jacket = centres(found[("J2", "1", "jacket")][0], hollow=True)
+        origin, y = place(obj)
+        assert np.allclose(origin, at, atol=1e-9), (obj.name, origin, at)
+        assert np.allclose(y, ahead, atol=1e-6), (obj.name, y, ahead)
+    jacket = centres(found[("J2", "1", "jacket")][0])
     assert np.allclose(jacket[-1], at + ahead * JACKET, atol=1e-7), (jacket[-1], at + ahead * JACKET)
     assert math.isclose(through_length(line[:-1]), setting("J2").length_mm * 1e-3, rel_tol=0.005)
     assert wires.end_note(setting("J2")) is None  # a 0.9 mm conductor: the ferrule takes 0.6 to 1.0 mm
@@ -144,7 +170,7 @@ def main():
     setting("J2").length_mm += 10.0
     found = pieces()
     line = centres(found[("J2", "1", "conductor")][0])
-    assert np.allclose(np.array(found[("J2", "1", "end")][0].matrix_basis)[:3, 3], line[-2], atol=1e-9)
+    assert np.allclose(place(found[("J2", "1", "end")][0])[0], line[-2], atol=1e-9)
     assert math.isclose(through_length(line[:-1]), setting("J2").length_mm * 1e-3, rel_tol=0.005)
 
     # A conductor it does not take: said so (16 AWG solid, 1.29 mm)
@@ -164,8 +190,10 @@ def main():
     pad = collar[wires.PAD]
     assert pick._item(collar, collar.matrix_world.translation) == (pad, True)
     pick.select_part(bpy.context, pad, collar)
+    path = wire_paths.find(collar[wires.FOOTPRINT], pad)  # (the wire's path too, as a click on the wire selects it)
+    assert path is not None
     assert set(bpy.context.selected_objects) == {*found[("J2", "1", "conductor")], *found[("J2", "1", "jacket")],
-                                                  collar, sleeve}
+                                                  path, collar, sleeve}, [obj.name for obj in bpy.context.selected_objects]
 
     # J1's twisted pair, each wire with a ferrule on its own end
     for number in ("1", "2"):
@@ -175,7 +203,7 @@ def main():
     assert wires.last_pair(*(setting("J1").footprint_id, setting("J1").pad_id)) is not None
     for number in ("1", "2"):
         line = centres(found[("J1", number, "conductor")][0])
-        assert np.allclose(np.array(found[("J1", number, "end")][0].matrix_basis)[:3, 3], line[-2], atol=1e-9)
+        assert np.allclose(place(found[("J1", number, "end")][0])[0], line[-2], atol=1e-9)
 
     # The library gone: the wires end cut, said so; their End kept, the ferrules back with it;
     # the appended ferrule gone with the last wire that had it
@@ -188,13 +216,14 @@ def main():
     wire_libraries.add_library(LIBRARY, str(library))
     assert len(pieces()[("J2", "1", "end")]) == 2 and wires.end_note(setting("J2")) is None
 
-    # Cut again: no ferrule, the jacket to the wire's end
+    # Cut again: no ferrule, the jacket to the wire's end, its conductor's cut end just past it
     setting("J2").end = "CUT"
     found = pieces()
     assert ("J2", "1", "end") not in found
     line = centres(found[("J2", "1", "conductor")][0])
-    jacket = centres(found[("J2", "1", "jacket")][0], hollow=True)
-    assert np.allclose(jacket[-1], line[-1], atol=1e-9)
+    jacket = centres(found[("J2", "1", "jacket")][0])
+    assert np.allclose(jacket[-1], line[-2], atol=1e-9), (jacket[-1], line[-2])
+    assert math.isclose(float(np.linalg.norm(line[-1] - line[-2])), wire_paths.STUB_M, rel_tol=1e-4)
     assert solder.last_build("THT")["joints"] == joints
     print("KLS_WIRE_ENDS_OK")
     kileido.unregister()

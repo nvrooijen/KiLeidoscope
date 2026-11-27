@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, solder, state, wires  # noqa: E402
+from kileido import apply, solder, state, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -37,16 +37,34 @@ def with_fields(data, fields):
     return data
 
 
+def evaluated(obj):
+    """A wire object as drawn: its evaluated mesh's points and materials (wire_paths' Geometry
+    Nodes sweep its lead's tube on along its path; their materials evaluated copies)."""
+    drawn = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = drawn.to_mesh()
+    try:
+        co = np.empty(len(mesh.vertices) * 3, np.float64)
+        mesh.vertices.foreach_get("co", co)
+        materials = [material.original if material is not None else None for material in mesh.materials]
+    finally:
+        drawn.to_mesh_clear()
+    return co.reshape(-1, 3), materials
+
+
 def coordinates(obj):
-    co = np.empty(len(obj.data.vertices) * 3, np.float64)
-    obj.data.vertices.foreach_get("co", co)
-    return co.reshape(-1, 3)
+    return evaluated(obj)[0]
+
+
+def material(obj):
+    """The material a wire object is drawn in (a jacket's one)."""
+    return evaluated(obj)[1][0]
 
 
 def pieces():
+    """Every wire's conductor and jacket by (reference, pad number, piece); not their paths."""
     found = {}
     for obj in state.board.collection.all_objects:
-        if obj.get(wires.FOOTPRINT) is not None:
+        if obj.get(wires.FOOTPRINT) is not None and obj.get(wires.PIECE) not in (wire_paths.PATH, wire_paths.ROUTE):
             found[(obj.parent["kls_reference"], obj.parent["kls_pads"][obj[wires.PAD]][0], obj[wires.PIECE])] = obj
     return found
 
@@ -67,6 +85,8 @@ def across(obj):
 
 
 def through_length(conductor):
+    """From the board's face along the conductor's centre line to its end: its Length, and the
+    STUB_M (0.1 mm) it runs on past its jacket's end (within the tolerances used)."""
     centres = coordinates(conductor).reshape(-1, wires.SIDES, 3).mean(axis=1)
     return float(np.linalg.norm(np.diff(centres, axis=0), axis=1).sum() - (centres[1, 2] - centres[0, 2]) + centres[1, 2])
 
@@ -133,12 +153,14 @@ def main():
     one = wires.setting(*ids("J1"))
     assert (one.gauge, one.colour, one.length_mm) == ("FOOTPRINT", "NET", 30.0), (one.gauge, one.colour, one.length_mm)
     assert math.isclose(across(found[("J1", "1", "conductor")]), wires.awg_diameter(18), rel_tol=0.02)
-    assert found[("J1", "1", "jacket")].data.materials[0] == state.board.materials["wire:jacket:blue"]
-    assert math.isclose(through_length(found[("J1", "1", "conductor")]), 60e-3, rel_tol=0.005)
+    assert material(found[("J1", "1", "jacket")]) == state.board.materials["wire:jacket:blue"]
+    assert math.isclose(through_length(found[("J1", "1", "conductor")]), 60e-3, rel_tol=0.005), \
+        through_length(found[("J1", "1", "conductor")])
     assert all(np.array_equal(coordinates(found[key]), plain[key][1]) for key in plain if key[0] != "J1"), \
         "the other footprints' wires as they were"
     one.gauge, one.colour = "AWG30", "GREEN"  # set in Blender: the field still wins
     assert math.isclose(across(pieces()[("J1", "1", "conductor")]), wires.awg_diameter(18), rel_tol=0.02)
+    assert bpy.ops.kileido.wire_select(footprint_id=one.footprint_id, pad_id=one.pad_id) == {"FINISHED"}
     log = drawn()
     assert ("label", "18 AWG · 0.82 mm²", "LOCKED") in log and ("label", "Blue", "LOCKED") in log, log
     assert any(entry[0] == "label" and entry[1].startswith("Set by KiCad's field") for entry in log)
@@ -154,7 +176,7 @@ def main():
     apply.load_frames(frames(data))
     found = pieces()
     assert {key[:2] for key in found} - {key[:2] for key in plain} == {("TP1", "1"), ("J6", "2")}, sorted(found)
-    assert found[("TP1", "1", "jacket")].data.materials[0] == state.board.materials["wire:jacket:red"]
+    assert material(found[("TP1", "1", "jacket")]) == state.board.materials["wire:jacket:red"]
     assert math.isclose(through_length(found[("J6", "2", "conductor")]), 40e-3, rel_tol=0.005)
     assert solder.last_build("THT")["joints"] == 10, solder.last_build("THT")
     assert sorted(wires.field_notes()) == [
@@ -163,6 +185,8 @@ def main():
     assert wires.offer(frame_of("TP1"), ids("TP1")[1]).endswith("gives its wire (below)")
     assert wires.offer(frame_of("TP2"), ids("TP2")[1]).endswith("Only plated through-hole pads take a wire so far")
     assert wires.add(*ids("TP1")) is None  # a field's pad: not added by hand as well
+    j6 = wires.setting(*ids("J6", "2"))
+    assert bpy.ops.kileido.wire_select(footprint_id=j6.footprint_id, pad_id=j6.pad_id) == {"FINISHED"}
     log = drawn()
     notes = [entry[1] for entry in log if entry[0] == "label"]
     understood = notes.index("“KiLeidoscope Wire 2”: not understood:")  # (wrapped: the words next)
@@ -171,8 +195,9 @@ def main():
     assert any(entry[0] == "label" and entry[1] == "TP2: “KiLeidoscope Wire 1”" for entry in log)
     # ... Direction 45° from the field: J6 pad 2's straight heads (sin, -cos) of it
     centres = coordinates(found[("J6", "2", "conductor")]).reshape(-1, wires.SIDES, 3).mean(axis=1)
-    step = centres[-1] - centres[-2]
-    assert np.allclose(step[:2] / np.linalg.norm(step[:2]), (math.sin(math.pi / 4), -math.cos(math.pi / 4)), atol=1e-6)
+    step = centres[-1] - centres[-2]  # (its stub past the jacket, on the way its path ends)
+    assert np.allclose(step[:2] / np.linalg.norm(step[:2]), (math.sin(math.pi / 4), -math.cos(math.pi / 4)),
+                       atol=1e-4)  # (float32 over its short stub)
 
     # A field gone: its wire goes; J1's pad 1 back to its own settings (now 30 AWG, green)
     data = with_fields(data, {})
@@ -180,7 +205,7 @@ def main():
     found = pieces()
     assert {key[:2] for key in found} == {key[:2] for key in plain} and not wires.field_notes()
     assert math.isclose(across(found[("J1", "1", "conductor")]), wires.awg_diameter(30), rel_tol=0.02)
-    assert found[("J1", "1", "jacket")].data.materials[0] == state.board.materials["wire:jacket:green"]
+    assert material(found[("J1", "1", "jacket")]) == state.board.materials["wire:jacket:green"]
     print("KLS_WIRE_FIELDS_OK")
     kileido.unregister()
 

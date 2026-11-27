@@ -178,16 +178,25 @@ def select_part(context, item_id, hit=None, extend=False):
         for obj in tuple(context.selected_objects):
             obj.select_set(False)
     if hit is not None and hit.get(WIRE) is not None:  # a wire: its conductor and jacket, the one clicked active
-        chosen = [obj for obj in board.collection.all_objects
+        chosen = [obj for obj in board.collection.all_objects  # (its paths: only the one it bends by, below)
                   if obj.get(WIRE) == hit[WIRE] and obj.get(WIRE_PAD) == hit.get(WIRE_PAD)
+                  and obj.get("kls_wire_piece") not in (wire_paths.PATH, wire_paths.ROUTE)
                   and obj.visible_get(view_layer=view_layer)]
-        path = wire_paths.path_for(hit)  # bent by hand: its path too, active (Tab bends it)
+        path = wire_paths.path_for(hit)  # its path too, active (Tab bends it)
+        if path is None and hit.get("kls_wire_piece") == "cable":  # a cable's model: the cable's own path
+            path = wire_paths.find(hit[WIRE], hit.get(WIRE_PAD), wire_paths.ROUTE)
+        elif path is None:  # an end item, an along item: its wire's path (not the library's shared mesh)
+            jacket = next((obj for obj in chosen if obj.get("kls_wire_piece") == "jacket"), None)
+            path = wire_paths.path_for(jacket) if jacket is not None else None
         if path is not None and path.visible_get(view_layer=view_layer) and path not in chosen:
             chosen.append(path)
         for obj in chosen:
             obj.select_set(True)
         if hit in chosen:
             view_layer.objects.active = path if path in chosen else hit
+            # the wire clicked, for the Wires column (wires.chosen): a twisted pair's shared path is
+            # its first wire's, active though the second was clicked
+            context.scene[wire_paths.CHOSEN] = f"{hit[WIRE]}/{hit.get(WIRE_PAD)}"
             _show_in_outliners(context)
         return None
     frame = footprint_frame(item_id)

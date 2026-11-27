@@ -32,7 +32,7 @@ from .objects import link_owned, set_visible
 from .state import board, each_loaded
 
 SWITCH = "kileido_wires_bendable"  # the scene's switch (the Wires tab)
-GROUP = "KLS_WirePath_v2"  # (v2: Material)
+GROUP = "KLS_WirePath_v4"  # (v4: the seam rule only at the seam; v3: Inner and Plated, a trimmed end, a pair easing in and finishing)
 MODIFIER = "KLS wire path"
 PATH = "path"  # a path's piece (wires.PIECE): a wire's, a twisted pair's
 ROUTE = "cable path"  # a cable's path's piece (on its first core's wire): the cable model draws along it
@@ -43,8 +43,12 @@ TAG = "kls_wire_path"  # on a path's curve data: a depsgraph update of it is a p
 MADE = "kls_path_made"  # on a path: its points as made (JSON); otherwise shaped by hand
 WANTED = "kls_path_wanted"  # on a path: its length (m) as last made, stretched or read
 PARKED = "kls_path_parked"  # on a path not wanted now: hidden, kept
+CHOSEN = "kls_wire_chosen"  # on the scene: the wire last clicked ("footprint id/pad id"), its path maybe another's
 LEAD = "kls_path_lead"  # on a wire's jacket: its length not along the path (m), as Length counts it
 AXIS, AXIS_START = "kls_path_axis", "kls_path_axis_start"  # on a bent wire's mesh: its rings' middles, firsts
+RESOLUTION = 64  # a path's points drawn per Bezier section (Blender's 12 show as straight pieces)
+MOUTH = "kls_path_mouth"  # on a cable's path: where its mouth was placed (its start, its heading: 6 numbers)
+RUN_ON = "kls_path_run_on"  # on a wire's jacket: how far it runs on straight past its path's end (m)
 FACTOR = "kls_path_factor"  # on a wire's jacket: its length along the path per metre of path (a pair's: > 1)
 SIDES = 24  # round a wire (wires.SIDES)
 PIN_SHARE = 0.4  # of a path's length: how far a moved start's correction fades out
@@ -55,7 +59,8 @@ _sync_due = False
 
 
 def enabled(scene=None):
-    return bool(getattr(scene or bpy.context.scene, SWITCH, False))
+    """Every wire runs along a path (the trial's switch, SWITCH, is gone: kept for old files)."""
+    return True
 
 
 # --- The path -------------------------------------------------------------------------------
@@ -78,17 +83,43 @@ def _points(path):
             for point in path.data.splines[0].bezier_points]
 
 
+def _fingerprint(controls):
+    """Bezier points ((co, left, right, left kind, right kind), the footprint's frame) as JSON,
+    to the micrometre (as Blender keeps them); an automatic handle's place left out (Blender
+    works it out)."""
+    rows = []
+    for co, left, right, left_kind, right_kind in controls:
+        row = [[round(float(np.float32(value)), 6) for value in co]]
+        for handle, kind in ((left, left_kind), (right, right_kind)):
+            row.append(kind if kind in ("AUTO", "VECTOR") else [round(float(np.float32(value)), 6) for value in handle])
+        rows.append(row)
+    return json.dumps(rows)
+
+
 def _made(path):
-    """The path's points and handle kinds as JSON, to tell whether they were shaped since made."""
+    """The path's points as JSON (`_fingerprint`), to tell whether they were shaped since made."""
     spline = path.data.splines[0] if path.data.splines else None
     kinds = [(point.handle_left_type, point.handle_right_type) for point in spline.bezier_points] if spline else []
-    return json.dumps([[[round(value, 9) for value in vector] for vector in point] for point in _points(path)]
-                      + kinds)
+    return _fingerprint([(*point, *kind) for point, kind in zip(_points(path), kinds)])
 
 
 def shaped(path):
     """Shaped by hand since it was made (or stretched)."""
     return path.get(MADE) != _made(path)
+
+
+def start_of(path):
+    """Where the path starts and the way it heads there (unit), in its footprint's frame:
+    (numpy (3,), numpy (3,)), or None."""
+    points = _points(path)
+    if len(points) < 2:
+        return None
+    start = np.array(points[0][0], dtype=float)
+    heading = np.array(points[0][2], dtype=float) - start  # (its handle; a vector handle: towards the next point)
+    if np.linalg.norm(heading) < 1e-9:
+        heading = np.array(points[1][1], dtype=float) - start
+    size = float(np.linalg.norm(heading))
+    return (start, heading / size) if size > 1e-12 else None
 
 
 def length_of(path):
@@ -103,22 +134,49 @@ def length_of(path):
     return total
 
 
-def _straight(path, start, ahead, length):
-    """The path made anew: straight from `start` along `ahead` (unit) for `length` (m), in the
-    footprint's frame, its handles a third of the way along, kept on that line."""
+def straight(start, ahead, length):
+    """A straight path's Bezier points: from `start` along `ahead` (unit) for `length` (m),
+    its handles a third of the way along, kept on that line."""
+    start, ahead = np.asarray(start, dtype=float), np.asarray(ahead, dtype=float)
+    third, end = ahead * length / 3.0, start + ahead * length
+    return [(start, start - third, start + third, "ALIGNED", "ALIGNED"), (end, end - third, end + third, "ALIGNED",
+                                                                            "ALIGNED")]
+
+
+def curved(start, ahead, end, onward, between=(), straight=0.0):
+    """A path's Bezier points from `start` heading `ahead` to `end` heading `onward` (unit), as
+    wires.py's `_joined` (its handles a third of the gap long), through `between` points (their
+    handles automatic) where given; its last `straight` (m) straight along `onward` (a wire
+    running into a cable's core: it enters it on its axis)."""
+    start, ahead, end, onward = (np.asarray(value, dtype=float) for value in (start, ahead, end, onward))
+    straight = min(max(straight, 0.0), 0.4 * float(np.linalg.norm(end - start)))
+    entry = end - onward * straight
+    third = float(np.linalg.norm(entry - start)) / 3.0
+    points = [(start, start - ahead * third, start + ahead * third, "ALIGNED", "ALIGNED")]
+    points += [(np.asarray(at, dtype=float),) * 3 + ("AUTO", "AUTO") for at in between]
+    points.append((entry, entry - onward * third, entry + onward * (straight / 3.0 if straight > 1e-9 else third),
+                   "ALIGNED", "ALIGNED"))
+    if straight > 1e-9:
+        points.append((end, end - onward * straight / 3.0, end + onward * straight / 3.0, "ALIGNED", "ALIGNED"))
+    return points
+
+
+def _write(path, controls):
+    """The path made anew from Bezier points (`straight`, `curved`), in the footprint's frame."""
     path.matrix_basis = Matrix.Identity(4)
     curve = path.data
     curve.splines.clear()
     spline = curve.splines.new("BEZIER")
-    spline.bezier_points.add(1)
-    start, ahead = np.asarray(start, dtype=float), np.asarray(ahead, dtype=float)
-    third = ahead * length / 3.0
-    for point, at in zip(spline.bezier_points, (start, start + ahead * length)):
-        point.handle_left_type = point.handle_right_type = "ALIGNED"
-        point.co = Vector(at)
-        point.handle_left, point.handle_right = Vector(at - third), Vector(at + third)
-    path[MADE] = _made(path)
-    path[WANTED] = length
+    spline.bezier_points.add(len(controls) - 1)
+    for point, (co, left, right, left_kind, right_kind) in zip(spline.bezier_points, controls):
+        point.handle_left_type, point.handle_right_type = left_kind, right_kind
+        point.co = Vector(co)
+        if left_kind not in ("AUTO", "VECTOR"):
+            point.handle_left = Vector(left)
+        if right_kind not in ("AUTO", "VECTOR"):
+            point.handle_right = Vector(right)
+    path[MADE] = _fingerprint(controls)
+    path[WANTED] = length_of(path)
 
 
 def _stretch(path, length):
@@ -142,14 +200,40 @@ def _stretch(path, length):
     path[WANTED] = length
 
 
+_deferred = []  # a path left as it was while open in Edit Mode (`_editing`): the wires again after
+
+
+def _editing(path):
+    """The path is open in Edit Mode: its curve is the user's to change now. Writing it from
+    here (clearing its splines under the edit) can crash Blender: it waits (`_deferred`)."""
+    try:
+        return path.mode == "EDIT"
+    except ReferenceError:
+        return False
+
+
 def ensure(frame, pad_id, reference, number, start, ahead, length, piece=PATH):
     """The wire's path (`pad_id`'s on `frame`; a pair's first wire's), as wanted now: made when
     missing; while not shaped by hand, straight from `start` along `ahead` (the footprint's
     frame) for `length` (m); shaped, its end moved on or back to `length` when that changed.
     Shown, part of this update (board.touched). `piece`: PATH, or ROUTE (a cable's)."""
-    footprint_id = frame["kls_id"]
     length = max(length, MIN_PATH_M)
+    path, made = ensure_shape(frame, pad_id, reference, number, straight(start, ahead, length), piece)
+    if not made and shaped(path) and abs(path.get(WANTED, 0.0) - length) > 1e-7:
+        if _editing(path):
+            _deferred.append(path.name)
+        else:
+            _stretch(path, length)
+    return path
+
+
+def ensure_shape(frame, pad_id, reference, number, controls, piece=PATH):
+    """The wire's path as wanted now (`ensure`'s, any shape): made from `controls` (Bezier
+    points: `straight`, `curved`) when missing, or while not shaped by hand when they
+    changed; shaped, kept. (the path, whether it was made anew)."""
+    footprint_id = frame["kls_id"]
     path = find(footprint_id, pad_id, piece)
+    made = False
     if path is None:
         name = components.wire_name(reference, number, piece)
         curve = bpy.data.curves.new(name, "CURVE")
@@ -160,30 +244,26 @@ def ensure(frame, pad_id, reference, number, start, ahead, length, piece=PATH):
         path[FOOTPRINT], path[PAD], path[PIECE] = footprint_id, pad_id, piece
         link_owned(path, "components")
         components.attach(path, frame, Matrix.Identity(4))
-        _straight(path, start, ahead, length)
+        _write(path, controls)
+        made = True
     else:
         if path.parent != frame:
             components.attach(path, frame, Matrix.Identity(4))
-        if not shaped(path):
-            wanted = _made_straight(start, ahead, length)
-            if path.get(MADE) != wanted:
-                _straight(path, start, ahead, length)
-        elif abs(path.get(WANTED, 0.0) - length) > 1e-7:
-            _stretch(path, length)
+        if not shaped(path) and path.get(MADE) != _fingerprint(controls):
+            if _editing(path):
+                _deferred.append(path.name)
+            else:
+                _write(path, controls)
+                made = True
     path.pop(PARKED, None)
+    if path.data.resolution_u != RESOLUTION:  # (smooth bends: the wire is swept along what Blender draws)
+        path.data.resolution_u = RESOLUTION
     components.rename(path, components.wire_name(reference, number, piece))
     set_visible(path, True)
+    if path.show_in_front != path.select_get():  # (a file saved while it was selected: `_front`)
+        path.show_in_front = path.select_get()
     board.touched.add(path.name)
-    return path
-
-
-def _made_straight(start, ahead, length):
-    """What MADE would read for a path made straight (`_straight`) from these."""
-    start, ahead = np.asarray(start, dtype=float), np.asarray(ahead, dtype=float)
-    third, end = ahead * length / 3.0, start + ahead * length
-    points = [(start, start - third, start + third), (end, end - third, end + third)]
-    return json.dumps([[[round(float(value), 9) for value in vector] for vector in point] for point in points]
-                      + [("ALIGNED", "ALIGNED")] * 2)
+    return path, made
 
 
 def park(path):
@@ -195,7 +275,7 @@ def park(path):
 def reset(footprint_id, pad_id, piece=PATH):
     """Its path made anew from Length and Direction at the next update."""
     path = find(footprint_id, pad_id, piece)
-    if path is not None:
+    if path is not None and not _editing(path):
         curve = path.data
         bpy.data.objects.remove(path)
         if curve.users == 0:
@@ -204,20 +284,31 @@ def reset(footprint_id, pad_id, piece=PATH):
 
 # --- A wire drawn along its path ------------------------------------------------------------
 
-def hook(obj, path, anchor, offset, turns, radius, extra, step, material=None):
+def hook(obj, path, anchor, offset, turns, radius, extra, step, material=None, inner=None, plated=-1.0,
+         ease=0.0, finish=None, finish_radius=None):
     """`obj` (a wire's conductor or jacket, its mesh the lead's centre line) drawn by GROUP:
     a round of `radius` along the lead and on along `path`, whose start is pinned to `anchor`
     (the footprint's frame, as the wire's mesh); a pair's wire `offset` from its middle there,
-    turning `turns` a metre round it; on `extra` past the path's end; points `step` apart; in
-    `material` (the object's own: what it draws has none of its own)."""
+    turning `turns` a metre round it; on `extra` past the path's end (below 0: short of it), straight
+    along the way it heads there;
+    points `step` apart; in `material` (the object's own: what it draws has none of its own),
+    past `plated` along it (m; below 0: none) in `inner` (a conductor's copper core).
+
+    A cable's core: `finish` its end (its attach point, pinned there), `finish_radius` its
+    distance from the path's end (a pair's: half their attach points' spacing; else 0), the
+    twist fitted to end there, coming in from `offset` over `ease` (m)."""
     modifier = obj.modifiers.get(MODIFIER)
     if modifier is None:
         modifier = obj.modifiers.new(MODIFIER, "NODES")
     group = path_group()
     if modifier.node_group != group:
         modifier.node_group = group
-    values = {"Path": path, "Anchor": Vector(anchor), "Offset": Vector(offset), "Turns": float(turns),
-              "Radius": float(radius), "Extra": float(extra), "Step": float(step), "Material": material}
+    offset = Vector(offset)
+    values = {"Path": path, "Anchor": Vector(anchor), "Offset": offset, "Turns": float(turns),
+              "Radius": float(radius), "Extra": float(extra), "Step": float(step), "Material": material,
+              "Inner": inner if inner is not None else material, "Plated": float(plated), "Ease": float(ease),
+              "Finish": Vector(finish) if finish is not None else Vector(), "Finishing": float(finish is not None),
+              "Finish Radius": float(offset.length if finish_radius is None else finish_radius)}
     changed = False
     for item in group.interface.items_tree:
         if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name in values:
@@ -360,14 +451,19 @@ def path_for(obj):
 
 def path_group():
     """GROUP: the wire's lead (its mesh's rings' middles, AXIS where AXIS_START, in order)
-    and on along Path, as one line,
-    swept round (Radius, SIDES round, capped, smooth sides; in Material),
-    with the UV map wires take (U round, V along in metres: wire_libraries.UV_MAP).
+    and on along Path, as one line, swept round (Radius, SIDES round, capped, smooth sides;
+    in Material, past Plated along it in Inner), with the UV map wires take (U round, V
+    along in metres: wire_libraries.UV_MAP).
 
     Path: its start moved onto Anchor, the move fading out along PIN_SHARE of it; resampled
     every Step; a pair's wire `Offset` from it at its start (square to it), turning Turns a
-    metre round it (right-handed about the way on, in its least-twisting frame); its first
-    point dropped (the lead's last); Extra on past its end (the conductor's cut end)."""
+    metre round it (right-handed about the way on, in its least-twisting frame).
+
+    Finishing (1: a cable's core): its end pinned on Finish (fading in along PIN_SHARE); its
+    distance from the path going from Offset's to Finish Radius over Ease, the twist easing
+    in after Ease and out at the end, as many turns as Turns gives, give or take what ends it
+    on Finish. Its first point dropped (the lead's last); Extra on past its end, or (below 0)
+    cut back from it."""
     group = bpy.data.node_groups.get(GROUP)
     if group is not None:
         return group
@@ -375,7 +471,8 @@ def path_group():
     group.is_modifier = True
     for socket, kind in (("Geometry", "Geometry"), ("Path", "Object"), ("Anchor", "Vector"), ("Offset", "Vector"),
                          ("Turns", "Float"), ("Radius", "Float"), ("Extra", "Float"), ("Step", "Float"),
-                         ("Material", "Material")):
+                         ("Material", "Material"), ("Inner", "Material"), ("Plated", "Float"), ("Ease", "Float"),
+                         ("Finish", "Vector"), ("Finishing", "Float"), ("Finish Radius", "Float")):
         group.interface.new_socket(name=socket, in_out="INPUT", socket_type=f"NodeSocket{kind}")
     group.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
     tree, links = group.nodes, group.links
@@ -422,8 +519,17 @@ def path_group():
         return new("GeometryNodeStoreNamedAttribute", {"Geometry": geometry, "Name": name, "Value": value},
                    data_type=kind, domain=domain).outputs["Geometry"]
 
+    def ramp(value, low, high, interpolation="SMOOTHSTEP"):  # 0 at `low`, 1 at `high`, eased, clamped
+        return new("ShaderNodeMapRange", {"Value": value, "From Min": low, "From Max": high, "To Min": 0.0,
+                                          "To Max": 1.0}, interpolation_type=interpolation, clamp=True).outputs["Result"]
+
+    def last_of(geometry):
+        count = new("GeometryNodeAttributeDomainSize", {"Geometry": geometry}, component="CURVE").outputs["Point Count"]
+        return op("SUBTRACT", count, 1)
+
     index = tree.new("GeometryNodeInputIndex").outputs["Index"]
     along = tree.new("GeometryNodeSplineParameter").outputs["Length"]
+    position = tree.new("GeometryNodeInputPosition").outputs["Position"]
     order = "kls_path_order"
     # the lead: the mesh's points, in order
     lead = new("GeometryNodeMeshToPoints", {
@@ -432,33 +538,53 @@ def path_group():
         "Position": new("GeometryNodeInputNamedAttribute", {"Name": AXIS}, data_type="FLOAT_VECTOR").outputs[0]}
                ).outputs["Points"]
     lead = store(lead, order, index)
-    # the path: as the object draws it, in this object's space, resampled
+    # the path: as the object draws it, in this object's space, resampled; its start on the anchor
     info = new("GeometryNodeObjectInfo", {"Object": get["Path"]}, transform_space="RELATIVE").outputs["Geometry"]
     path = new("GeometryNodeResampleCurve", {"Curve": info, "Mode": "Length", "Length": get["Step"]}).outputs["Curve"]
-    # its start on the anchor, the move fading out along PIN_SHARE of it
     total = new("GeometryNodeCurveLength", {"Curve": path}).outputs["Length"]
-    position = tree.new("GeometryNodeInputPosition").outputs["Position"]
+    pin = op("MAXIMUM", op("MULTIPLY", total, PIN_SHARE), 1e-9)
     moved = vop("SUBTRACT", get["Anchor"], at(path, position, 0))
-    fade = new("ShaderNodeMapRange", {"Value": op("DIVIDE", along, op("MAXIMUM", op("MULTIPLY", total, PIN_SHARE),
-                                                                         1e-9)),
-                                      "From Min": 0.0, "From Max": 1.0, "To Min": 1.0, "To Max": 0.0},
-               interpolation_type="SMOOTHSTEP", clamp=True).outputs["Result"]
-    path = new("GeometryNodeSetPosition", {"Geometry": path, "Offset": scaled(moved, fade)}).outputs["Geometry"]
-    # a pair's wire round it: Offset at its start, turning Turns a metre
+    path = new("GeometryNodeSetPosition", {"Geometry": path, "Offset": scaled(moved, op(
+        "SUBTRACT", 1.0, ramp(along, 0.0, pin)))}).outputs["Geometry"]
+    # a pair's wire round it: from Offset at its start; a cable's core's, to its Finish
+    total = new("GeometryNodeCurveLength", {"Curve": path}).outputs["Length"]
     tangent = tree.new("GeometryNodeInputTangent").outputs["Tangent"]
     normal = tree.new("GeometryNodeInputNormal").outputs["Normal"]
     binormal = vop("CROSS_PRODUCT", tangent, normal)
+    end = last_of(path)
     start_normal, start_binormal = at(path, normal, 0), at(path, binormal, 0)
-    phase = op("ARCTAN2", vop("DOT_PRODUCT", get["Offset"], start_binormal, output=1),
+    end_normal, end_binormal, end_point = at(path, normal, end), at(path, binormal, end), at(path, position, end)
+    begin = op("ARCTAN2", vop("DOT_PRODUCT", get["Offset"], start_binormal, output=1),
                vop("DOT_PRODUCT", get["Offset"], start_normal, output=1))
-    angle = op("ADD", phase, op("MULTIPLY", op("MULTIPLY", get["Turns"], 2.0 * math.pi), along))
-    radius = vop("LENGTH", get["Offset"], output=1)
+    finish_offset = vop("SUBTRACT", get["Finish"], end_point)
+    finish = op("ARCTAN2", vop("DOT_PRODUCT", finish_offset, end_binormal, output=1),
+                vop("DOT_PRODUCT", finish_offset, end_normal, output=1))
+    ease = op("MAXIMUM", get["Ease"], 1e-9)
+    twisting = op("MAXIMUM", op("SUBTRACT", total, get["Ease"]), 1e-9)  # (the length the twist turns along)
+    plain_angle = op("ADD", begin, op("MULTIPLY", op("MULTIPLY", get["Turns"], 2.0 * math.pi), along))
+    turned = op("SUBTRACT", finish, begin)
+    wanted = op("MULTIPLY", op("MULTIPLY", get["Turns"], 2.0 * math.pi), twisting)
+    turned = op("ADD", turned, op("MULTIPLY", 2.0 * math.pi, op("ROUND", op("DIVIDE", op(
+        "SUBTRACT", wanted, turned), 2.0 * math.pi))))
+    fitted_angle = op("ADD", begin, op("MULTIPLY", turned, ramp(along, get["Ease"], total, "SMOOTHERSTEP")))
+    angle = op("ADD", plain_angle, op("MULTIPLY", get["Finishing"], op("SUBTRACT", fitted_angle, plain_angle)))
+    near = vop("LENGTH", get["Offset"], output=1)
+    far = op("ADD", near, op("MULTIPLY", get["Finishing"], op("SUBTRACT", get["Finish Radius"], near)))
+    radius = op("ADD", near, op("MULTIPLY", op("SUBTRACT", far, near), ramp(along, 0.0, ease)))
     round_ = vop("ADD", scaled(normal, op("MULTIPLY", radius, op("COSINE", angle))),
                  scaled(binormal, op("MULTIPLY", radius, op("SINE", angle))))
     path = new("GeometryNodeSetPosition", {"Geometry": path, "Offset": round_}).outputs["Geometry"]
+    # exactly from the lead's end, and a cable's core exactly onto its Finish
+    end = last_of(path)
+    from_start = vop("SUBTRACT", vop("ADD", get["Anchor"], get["Offset"]), at(path, position, 0))
+    onto = vop("SUBTRACT", get["Finish"], at(path, position, end))
+    lead_in = op("SUBTRACT", 1.0, ramp(along, 0.0, op("MAXIMUM", ease, pin)))
+    lead_out = op("MULTIPLY", get["Finishing"], ramp(along, op("SUBTRACT", total, pin), total))
+    path = new("GeometryNodeSetPosition", {"Geometry": path, "Offset": vop(
+        "ADD", scaled(from_start, lead_in), scaled(onto, lead_out))}).outputs["Geometry"]
     # its points after the lead's (its first is the lead's last), then a point Extra past its end
-    count = new("GeometryNodeAttributeDomainSize", {"Geometry": path}, component="CURVE").outputs["Point Count"]
-    last, before = at(path, position, op("SUBTRACT", count, 1)), at(path, position, op("SUBTRACT", count, 2))
+    end = last_of(path)
+    last, before = at(path, position, end), at(path, position, op("SUBTRACT", end, 1))
     heading = vop("NORMALIZE", vop("SUBTRACT", last, before))
     points = new("GeometryNodeCurveToPoints", {"Curve": path}, mode="EVALUATED").outputs["Points"]
     points = new("GeometryNodeDeleteGeometry", {"Geometry": points, "Selection": new(
@@ -477,6 +603,12 @@ def path_group():
         links.new(part, joined.node.inputs["Geometry"])
     line = new("GeometryNodePointsToCurves", {"Points": joined, "Weight": new(
         "GeometryNodeInputNamedAttribute", {"Name": order}, data_type="FLOAT").outputs["Attribute"]}).outputs["Curves"]
+    # cut back by -Extra (an end item's jacket stopping short of it)
+    whole = new("GeometryNodeCurveLength", {"Curve": line}).outputs["Length"]
+    trim = new("GeometryNodeTrimCurve", {"Curve": line}, mode="LENGTH")
+    put(0.0, trim.inputs[4])
+    put(op("ADD", whole, op("MINIMUM", get["Extra"], 0.0)), trim.inputs[5])
+    line = trim.outputs["Curve"]
     # swept round, with its UV map
     line_capture = new("GeometryNodeCaptureAttribute", {"Geometry": line}, domain="POINT")
     line_capture.capture_items.new("FLOAT", "V")
@@ -491,21 +623,52 @@ def path_group():
                                            "Fill Caps": True}).outputs["Mesh"]
     sides = op("LESS_THAN", tree.new("GeometryNodeInputMeshFaceNeighbors").outputs["Vertex Count"], 4.5)
     mesh = new("GeometryNodeSetShadeSmooth", {"Mesh": mesh, "Shade Smooth": sides}, domain="FACE").outputs["Mesh"]
-    u = circle_capture.outputs["U"]
+    u, v = circle_capture.outputs["U"], line_capture.outputs["V"]
     face_u = new("GeometryNodeFieldOnDomain", {"Value": u}, data_type="FLOAT", domain="FACE").outputs[0]
-    seam = op("MULTIPLY", op("LESS_THAN", u, 0.25), op("GREATER_THAN", face_u, 0.25))  # a quad across the seam
-    uv = new("ShaderNodeCombineXYZ", {"X": op("ADD", u, seam), "Y": line_capture.outputs["V"]}).outputs["Vector"]
+    # a quad across the seam: its corners at U 0 (the profile's first point), the quad's others near 1
+    seam = op("MULTIPLY", op("LESS_THAN", u, 0.5 / SIDES), op("GREATER_THAN", face_u, 0.4))
+    uv = new("ShaderNodeCombineXYZ", {"X": op("ADD", u, seam), "Y": v}).outputs["Vector"]
     mesh = store(mesh, "kls_wire", uv, kind="FLOAT2", domain="CORNER")
+    # Material; past Plated along it (a conductor's stripped, tinned end), Inner (its copper)
     mesh = new("GeometryNodeSetMaterial", {"Geometry": mesh, "Material": get["Material"]}).outputs["Geometry"]
+    face_v = new("GeometryNodeFieldOnDomain", {"Value": v}, data_type="FLOAT", domain="FACE").outputs[0]
+    inside = op("MULTIPLY", op("GREATER_THAN", face_v, get["Plated"]), op("GREATER_THAN", get["Plated"], 0.0))
+    mesh = new("GeometryNodeSetMaterial", {"Geometry": mesh, "Selection": inside,
+                                           "Material": get["Inner"]}).outputs["Geometry"]
     links.new(mesh, sink.inputs["Geometry"])
     return group
 
 
 # --- Its length, read a moment after an edit --------------------------------------------------
 
+_in_front = set()  # the paths `_front` drew in front of their wires, by name
+
+
+def _front():
+    """A selected path drawn in front of its wire or cable (it runs inside it: Tab would show
+    its points hidden there); back behind it once no longer selected."""
+    try:
+        selected = [obj for obj in bpy.context.view_layer.objects.selected
+                    if obj.type == "CURVE" and obj.get(PIECE) in (PATH, ROUTE)]
+    except AttributeError:  # (no view layer at hand)
+        return
+    names = {obj.name for obj in selected}
+    for name in tuple(_in_front - names):
+        _in_front.discard(name)
+        obj = bpy.data.objects.get(name)
+        if obj is not None and obj.show_in_front:
+            obj.show_in_front = False
+    for obj in selected:
+        _in_front.add(obj.name)
+        if not obj.show_in_front:
+            obj.show_in_front = True
+
+
 def _updated(_scene, depsgraph):
-    """A path's curve changed (shaped by hand, an undo): its wires' Length read a moment after."""
+    """A path's curve changed (shaped by hand, an undo): its wires' Length read a moment after.
+    A path selected or no longer: drawn in front of its wire, or behind it again (`_front`)."""
     global _sync_due
+    _front()
     if _sync_due:
         return
     if any(isinstance(update.id, bpy.types.Curve) and update.id.get(TAG) for update in depsgraph.updates):
@@ -514,7 +677,8 @@ def _updated(_scene, depsgraph):
 
 
 def _sync():
-    """Each shaped path's length into its wires' Length (no update: their shape is the path's)."""
+    """Each shaped path's length into its wires' Length (no update: their shape is the path's);
+    a cable's path whose start moved: the wires again (its mouth goes where the path starts)."""
     global _sync_due
     _sync_due = False
     from . import wires  # (wires imports this module)
@@ -522,6 +686,12 @@ def _sync():
     for _ in each_loaded():
         if board.collection is None:
             continue
+        # a cable's path whose start moved: its mouth there, its cores routed into it again; a path
+        # left as it was while in Edit Mode, now out of it: the wires again
+        moved = bool(_deferred) and not any(_editing(obj) for obj in board.collection.all_objects
+                                            if obj.type == "CURVE" and obj.get(PIECE) in (PATH, ROUTE))
+        if moved:
+            _deferred.clear()
         users = {}
         for obj in board.collection.all_objects:
             path = path_for(obj) if obj.get(PIECE) == "jacket" else None
@@ -530,6 +700,11 @@ def _sync():
         for obj in board.collection.all_objects:
             if obj.type != "CURVE" or obj.get(PIECE) not in (PATH, ROUTE) or obj.get(PARKED):
                 continue
+            if obj.get(PIECE) == ROUTE:
+                start = start_of(obj)
+                mouth = obj.get(MOUTH)
+                moved |= start is not None and (mouth is None or not np.allclose(np.concatenate(start), list(mouth),
+                                                                                 atol=1e-6))
             length = length_of(obj)
             if abs(length - obj.get(WANTED, 0.0)) < 1e-7:
                 continue
@@ -543,8 +718,12 @@ def _sync():
             for jacket in users.get(obj.name, ()):
                 item = wires.setting(jacket[FOOTPRINT], jacket[PAD])
                 if item is not None and LEAD in jacket:
-                    item["length_mm"] = round((jacket[LEAD] + jacket.get(FACTOR, 1.0) * length) * 1e3, 4)
+                    item["length_mm"] = round((jacket[LEAD] + jacket.get(FACTOR, 1.0) * length
+                                               + jacket.get(RUN_ON, 0.0)) * 1e3, 4)
                     changed = True
+        if moved:
+            wires.refresh()
+            changed = True
     if changed:
         for window in bpy.context.window_manager.windows:
             for area in window.screen.areas:

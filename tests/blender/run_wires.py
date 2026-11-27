@@ -11,6 +11,7 @@ blender --background --factory-startup --python tests/blender/run_wires.py
 import json
 import math
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import bpy
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, components, cut, focus, models, pick, solder, state, wires  # noqa: E402
+from kileido import apply, components, cut, focus, models, pick, solder, state, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -32,48 +33,88 @@ def frames(snapshot):
     return b"".join(snapshot_frames(snapshot_from_jsonable(snapshot)))
 
 
+@contextmanager
+def evaluated(obj):
+    """The mesh the object draws: its modifiers' (the wire's whole sweep, wire_paths), not its
+    own data's (only its lead's tube), in its footprint's frame."""
+    shown = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    try:
+        yield shown.to_mesh()
+    finally:
+        shown.to_mesh_clear()
+
+
+def coordinates(obj):
+    """The drawn mesh's points (n, 3), in its footprint's frame."""
+    with evaluated(obj) as mesh:
+        co = np.empty(len(mesh.vertices) * 3, np.float64)
+        mesh.vertices.foreach_get("co", co)
+    return co.reshape(-1, 3)
+
+
+def world(obj):
+    """The drawn mesh's points (n, 3), in the world."""
+    matrix = np.array(obj.matrix_world)
+    return coordinates(obj) @ matrix[:3, :3].T + matrix[:3, 3]
+
+
+def size(obj):
+    """The drawn mesh's extent along the footprint's x, y and z (m)."""
+    return np.ptp(coordinates(obj), axis=0)
+
+
 def signed_volume(obj):
-    """The closed mesh's volume (m^3): positive when its faces turn outward."""
-    mesh = obj.data
-    co = np.empty(len(mesh.vertices) * 3, np.float64)
-    mesh.vertices.foreach_get("co", co)
-    mesh.calc_loop_triangles()
-    corners = np.empty(len(mesh.loop_triangles) * 3, np.int64)
-    mesh.loop_triangles.foreach_get("vertices", corners)
+    """The drawn closed mesh's volume (m^3): positive when its faces turn outward."""
+    with evaluated(obj) as mesh:
+        co = np.empty(len(mesh.vertices) * 3, np.float64)
+        mesh.vertices.foreach_get("co", co)
+        mesh.calc_loop_triangles()
+        corners = np.empty(len(mesh.loop_triangles) * 3, np.int64)
+        mesh.loop_triangles.foreach_get("vertices", corners)
     tris = co.reshape(-1, 3)[corners.reshape(-1, 3)]
     return float(np.einsum("ij,ij->i", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])).sum() / 6)
 
 
 def closed(obj):
-    """Every edge of the mesh shared by exactly two faces."""
+    """Every edge of the drawn mesh shared by exactly two faces."""
     counts = {}
-    for polygon in obj.data.polygons:
-        for edge in polygon.edge_keys:
-            counts[edge] = counts.get(edge, 0) + 1
-    return all(count == 2 for count in counts.values())
+    with evaluated(obj) as mesh:
+        for polygon in mesh.polygons:
+            for edge in polygon.edge_keys:
+                counts[edge] = counts.get(edge, 0) + 1
+    return bool(counts) and all(count == 2 for count in counts.values())
+
+
+def key_of(obj):
+    return obj.parent["kls_reference"], obj.parent["kls_pads"][obj[wires.PAD]][0], obj[wires.PIECE]
 
 
 def pieces():
-    found = {}
-    for obj in state.board.collection.all_objects:
-        if obj.get(wires.FOOTPRINT) is not None:
-            found[(obj.parent["kls_reference"], obj.parent["kls_pads"][obj[wires.PAD]][0], obj[wires.PIECE])] = obj
-    return found
+    """Each wire's conductor and jacket (its path curve aside: `paths`)."""
+    return {key_of(obj): obj for obj in state.board.collection.all_objects
+            if obj.get(wires.FOOTPRINT) is not None and obj[wires.PIECE] not in (wire_paths.PATH, wire_paths.ROUTE)}
+
+
+def paths():
+    """The wires' path curves (a wire's, or a pair's first wire's) wanted now (not parked)."""
+    return {key_of(obj)[:2]: obj for obj in state.board.collection.all_objects
+            if obj.get(wires.FOOTPRINT) is not None and obj[wires.PIECE] == wire_paths.PATH
+            and not obj.get(wire_paths.PARKED)}
 
 
 def heights(obj):
-    """The z of the mesh's lowest and highest point, in its footprint's frame (m; 0 at the part side's face)."""
-    z = [vertex.co.z for vertex in obj.data.vertices]
-    return min(z), max(z)
+    """The z of the drawn mesh's lowest and highest point, in its footprint's frame (m; 0 at the part side's face)."""
+    z = coordinates(obj)[:, 2]
+    return float(z.min()), float(z.max())
 
 
 def length_along(obj):
-    """How far the conductor's centre line runs above the board's face (m), from its rings."""
-    co = np.empty(len(obj.data.vertices) * 3, np.float64)
-    obj.data.vertices.foreach_get("co", co)
-    centres = co.reshape(-1, wires.SIDES, 3).mean(axis=1)
+    """How far the conductor's centre line runs above the board's face (m), from its drawn rings,
+    less the STUB_M its cut end runs on past the jacket's (Length ends where the jacket does)."""
+    centres = coordinates(obj).reshape(-1, wires.SIDES, 3).mean(axis=1)
     steps = np.linalg.norm(np.diff(centres, axis=0), axis=1)
-    return float(steps.sum() - (centres[1, 2] - centres[0, 2]) + centres[1, 2])  # less the part below the face
+    below = -centres[0, 2]  # the first ring's way up to the face (straight up the hole)
+    return float(steps.sum() - below - wire_paths.STUB_M)
 
 
 class FakeLayout:
@@ -114,22 +155,28 @@ def main():
     for reference in ("J7", "J8"):  # (ETH_A+/- and ETH_B+/-: pairs too)
         next(item for label, item in wires.listing() if label.startswith(f"{reference} pad 1")).twist_with = "NONE"
 
-    # One conductor and one jacket per wire pad (none in a strain-relief hole), hanging from
-    # its footprint's frame, never model parts
+    # One conductor and one jacket per wire pad (none in a strain-relief hole), and the path curve
+    # both are drawn along (each wire its own here: none twists), hanging from its footprint's
+    # frame, never model parts
     found = pieces()
-    assert sorted(found) == [(reference, number, piece) for reference, number in
-                             (("J1", "1"), ("J1", "2"), ("J2", "1"), ("J3", "1"), ("J4", "1"), ("J5", "1"),
-                              ("J7", "1"), ("J7", "2"), ("J8", "1"), ("J8", "2"))
-                             for piece in ("conductor", "jacket")], sorted(found)
-    assert all(obj.parent.get("kls_footprint") == 1 and obj.get("kls_model_fp_id") is None for obj in found.values())
+    pads = [("J1", "1"), ("J1", "2"), ("J2", "1"), ("J3", "1"), ("J4", "1"), ("J5", "1"),
+            ("J7", "1"), ("J7", "2"), ("J8", "1"), ("J8", "2")]
+    assert sorted(found) == [(*pad, piece) for pad in pads for piece in ("conductor", "jacket")], sorted(found)
+    lines = paths()
+    assert sorted(lines) == pads and all(obj.type == "CURVE" for obj in lines.values()), sorted(lines)
+    assert all(wire_paths.path_for(found[(*pad, piece)]) == lines[pad] for pad in pads
+               for piece in ("conductor", "jacket"))
+    assert all(obj.parent.get("kls_footprint") == 1 and obj.get("kls_model_fp_id") is None
+               for obj in (*found.values(), *lines.values()))
     assert all(found[("J1", number, piece)].parent == frame for number in "12" for piece in ("conductor", "jacket"))
+    assert lines[("J1", "1")].parent == frame and lines[("J1", "2")].parent == frame
     assert not board.model_objects_by_fp.get(frame["kls_id"])
     assert all(components.find(*components.key_of(obj)) == obj for obj in found.values())
     assert found[("J1", "1", "conductor")].name == "J1 · wire 1 conductor"
     # Sized from the footprint's name: conductor 0.9 mm, jacket 2.1 mm across
     for piece, across in (("conductor", 0.9e-3), ("jacket", 2.1e-3)):
-        size = found[("J1", "1", piece)].dimensions
-        assert math.isclose(min(size), across, rel_tol=0.02), (piece, tuple(size))
+        extent = size(found[("J1", "1", piece)])
+        assert math.isclose(min(extent), across, rel_tol=0.02), (piece, tuple(extent))
     # Closed and turned outward
     assert all(closed(obj) and signed_volume(obj) > 0 for obj in found.values())
     # Coloured from the nets: BAT+ and VIN red, BAT-, GND and 0V black, VOUT the sequence's first;
@@ -148,7 +195,7 @@ def main():
     j3_low, j3_high = heights(found[("J3", "1", "jacket")])
     assert j1_low > 0 and j2_high > bend and j3_high > bend
     assert j2_low < -thickness - 0.9 * bend and j3_low < -thickness - 0.9 * bend
-    ends = {reference: found[(reference, "1", "conductor")].data.vertices[-1].co.z for reference in ("J2", "J3")}
+    ends = {reference: coordinates(found[(reference, "1", "conductor")])[-1, 2] for reference in ("J2", "J3")}
     assert ends["J2"] < -thickness and ends["J3"] > 0, ends  # J2 runs off underneath, J3 on top
     assert [wires.default_colour(net, 0) for net in ("GND", "/power/VBAT", "USB_D-", "SDA")] == \
         ["black", "red", "black", "white"]
@@ -163,8 +210,7 @@ def main():
     # of the cut). The plane through J1 pad 1's hole: that wire shows (its joint is in the cut);
     # flipped, the other side's go; off, every wire shows
     bpy.context.view_layer.update()
-    tip = found[("J1", "1", "conductor")].matrix_world @ Vector(np.mean(
-        [tuple(vertex.co) for vertex in found[("J1", "1", "conductor")].data.vertices[:wires.SIDES]], axis=0))
+    tip = Vector(world(found[("J1", "1", "conductor")])[:wires.SIDES].mean(axis=0))
     cut.place("X")
     bpy.data.objects[cut.PLANE].location.x = tip.x
     hidden = {}
@@ -174,18 +220,17 @@ def main():
         cut.push()
         _, origin, normal = cut.plane_state()
         for key, obj in found.items():
-            co = np.array([tuple(obj.matrix_world @ vertex.co) for vertex in obj.data.vertices])
-            beyond = ((co - np.array(origin)) @ np.array(normal)).min() > 0
+            beyond = ((world(obj) - np.array(origin)) @ np.array(normal)).min() > 0
             twin = found[(*key[:2], "jacket" if key[2] == "conductor" else "conductor")]
-            twin_co = np.array([tuple(twin.matrix_world @ vertex.co) for vertex in twin.data.vertices])
-            away = beyond and ((twin_co - np.array(origin)) @ np.array(normal)).min() > 0
+            away = beyond and ((world(twin) - np.array(origin)) @ np.array(normal)).min() > 0
             assert obj.hide_get() == away and obj.hide_render == away, (flip, key)
+            assert lines[key[:2]].hide_get() == away, (flip, key)  # its path with it
         assert not found[("J1", "1", "conductor")].hide_get() and not found[("J1", "1", "jacket")].hide_get()
         hidden[flip] = {key[:2] for key, obj in found.items() if obj.hide_get()}
     assert ("J1", "2") in hidden[False] | hidden[True] and not hidden[False] & hidden[True], hidden
     scene.kileido_cut_flip = False
     scene.kileido_cut = False
-    assert not any(obj.hide_get() or obj.hide_render for obj in found.values())
+    assert not any(obj.hide_get() or obj.hide_render for obj in (*found.values(), *lines.values()))
     # KiCad names a 3D model it does not ship: no missing-model box over the wires
     assert frame.get(wires.WIRED) == 1
     box = components.find(components.PLACEHOLDER, frame["kls_id"])
@@ -203,9 +248,9 @@ def main():
     # KiCad's own wires: 2 mm -> 0.9 mm in 2.1 mm, 1.5 mm -> 0.65 mm in 1.7 mm), its stripped end
     # lying on the pad, its jacket on the board, the wire leaving towards the footprint's +Y
     for reference, conductor, outside in (("J4", 0.9e-3, 2.1e-3), ("J5", 0.65e-3, 1.7e-3)):
-        size = found[(reference, "1", "conductor")].dimensions
-        assert math.isclose(min(size), conductor, rel_tol=0.02), (reference, tuple(size))
-        assert math.isclose(min(found[(reference, "1", "jacket")].dimensions), outside, rel_tol=0.02), reference
+        extent = size(found[(reference, "1", "conductor")])
+        assert math.isclose(min(extent), conductor, rel_tol=0.02), (reference, tuple(extent))
+        assert math.isclose(min(size(found[(reference, "1", "jacket")])), outside, rel_tol=0.02), reference
         low, _ = heights(found[(reference, "1", "conductor")])
         assert 0 < low < 0.05e-3, (reference, low)  # on a film of solder on the pad
         low, _ = heights(found[(reference, "1", "jacket")])
@@ -228,14 +273,15 @@ def main():
     for reference, row in (("J1", 0), ("J3", 3)):  # (a flat wire's length runs from its pad's end)
         assert math.isclose(length_along(found[(reference, "1", "conductor")]), rows[row][1].length_mm * 1e-3,
                             rel_tol=0.01), reference
-    other = found[("J1", "2", "conductor")].data
+    other = found[("J1", "2", "conductor")].data, coordinates(found[("J1", "2", "conductor")])
     rows[0][1].length_mm = 55.0
     found = pieces()
     assert math.isclose(length_along(found[("J1", "1", "conductor")]), 55e-3, rel_tol=0.01)
-    assert found[("J1", "2", "conductor")].data == other  # the other wire is kept as it was
+    assert found[("J1", "2", "conductor")].data == other[0]  # the other wire is kept as it was
+    assert np.array_equal(coordinates(found[("J1", "2", "conductor")]), other[1])
     assert solder.last_build("THT")["joints"] == 8
     rows[0][1].length_mm = 2.0  # shorter than its rise and bend: they stay, a short straight ends it
-    assert pieces()[("J1", "1", "conductor")].dimensions.y > 6e-3
+    assert size(pieces()[("J1", "1", "conductor")])[1] > 6e-3
 
     # Transparent jackets (the Wires tab's own switch): every jacket fades (its object see-through for
     # the steady stage, its back faces culled), the conductors stay; a wire is never cut by that stage
@@ -260,27 +306,29 @@ def main():
     assert all(tuple(obj[focus.FOCUS]) == (0.0, 0.0, 1.0) for obj in found.values())
     assert not any(obj.data.materials[0].use_backface_culling for obj in found.values())
 
-    # A click on a wire stops there: its pad for KiCad, its conductor and jacket selected in Blender
+    # A click on a wire stops there: its pad for KiCad, its conductor, jacket and path selected in
+    # Blender, the path active (Tab bends it)
     jacket, conductor = found[("J1", "1", "jacket")], found[("J1", "1", "conductor")]
     pad = jacket[wires.PAD]
     assert pick._item(jacket, jacket.matrix_world.translation) == (pad, True)
     assert pick._item(conductor, conductor.matrix_world.translation) == (pad, True)
     assert pick.select_part(bpy.context, pad, jacket) is None
-    assert set(bpy.context.selected_objects) == {jacket, conductor}
-    assert bpy.context.view_layer.objects.active == jacket
+    assert set(bpy.context.selected_objects) == {jacket, conductor, lines[("J1", "1")]}
+    assert bpy.context.view_layer.objects.active == lines[("J1", "1")]
     assert pick.describe(pad) == "pad 1 of J1 (BAT+)"
 
     # A second snapshot keeps the wires and their settings (the sweep empties untouched meshes)
     apply.load_frames(frames(snapshot))
     found = pieces()
-    assert len(found) == 20 and all(len(obj.data.vertices) for obj in found.values())
+    assert len(found) == 20 and all(len(obj.data.vertices) and len(coordinates(obj)) for obj in found.values())
+    assert sorted(paths()) == pads
     assert math.isclose(wires.listing()[0][1].length_mm, 2.0)
     assert sum(1 for item in scene.kileido_wires) == 10  # one settings row per wire, not one per load
 
     # The footprint gone: its wires go with it
     without = dict(snapshot, footprints=[], pads=[])
     apply.load_frames(frames(without))
-    assert not pieces()
+    assert not pieces() and not paths()  # (a path not wanted now is parked: hidden, kept)
     print("KLS_WIRES_OK")
     kileido.unregister()
 

@@ -48,6 +48,10 @@ def make_library(path):
     sheath["kls_role"] = "case"
     model.objects.link(sheath)
     for core, x in enumerate(ACROSS, start=1):
+        inside = tube(f"core {core}", 0.475e-3, 1e-3, 9e-3)  # (its core inside: its colour, a wire's or the cable's)
+        inside.location = (x, 0.0, 0.0)
+        inside[wire_libraries.CORE] = core
+        model.objects.link(inside)
         attach = bpy.data.objects.new(f"attach {core}", None)
         attach.location = (x, 1e-3, 0.0)
         attach[wire_libraries.ATTACH] = core
@@ -76,11 +80,13 @@ def setting(reference, number="1"):
 
 
 def centres(obj):
-    """A hollow tube's (`_tube`'s jacket) rings' middles, in world space."""
-    co = np.empty(len(obj.data.vertices) * 3, np.float64)
-    obj.data.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3)
-    line = co[:len(co) // 2].reshape(-1, wires.SIDES, 3).mean(axis=1)
+    """A drawn wire's (its modifiers' sweep along its path) rings' middles, in world space."""
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    co = np.empty(len(mesh.vertices) * 3, np.float64)
+    mesh.vertices.foreach_get("co", co)
+    evaluated.to_mesh_clear()
+    line = co.reshape(-1, wires.SIDES, 3).mean(axis=1)
     matrix = np.array(obj.matrix_world)
     return line @ matrix[:3, :3].T + matrix[:3, 3]
 
@@ -104,10 +110,13 @@ def main():
         assert wires.last_pair(item.footprint_id, item.pad_id) is not None, reference
     wire_libraries.add_library(LIBRARY, str(make_library(folder / "network.blend")))
 
-    # The 4-core cable on J7 alone: too few wires
+    # The 4-core cable on J7 alone: drawn, J7's wires its cores 1 and 2, cores 3 and 4 without
+    # wires (in the cable's colours)
     setting("J7").cable = CABLE
-    assert wires.cable_note(setting("J7")).endswith("has 4 cores; J7 has 2 wires: single wires"), \
-        wires.cable_note(setting("J7"))
+    assert wires.cabled(setting("J7")) and wires.cabled(setting("J7", "2")), wires.cable_note(setting("J7"))
+    spare = next(obj for obj in pieces()[("J7", "1", wires.MODEL)] if obj.get(wire_libraries.CORE) == 4)
+    green = (*wires.shading.srgb_to_linear(wires._jacket_srgb("green")), 1.0)
+    assert np.allclose(spare[wire_libraries.COLOUR_ATTRIBUTE], green, atol=1e-5)
     # J8's Cable list offers J7's cable to join; joined, the four wires its cores
     j7_id = setting("J7").footprint_id
     entries = wires._cable_entries(setting("J8"))
@@ -133,7 +142,8 @@ def main():
         assert wires.last_pair(item.footprint_id, item.pad_id) is None, reference
     # each core runs into its own attach point (world space), on along the cable's +Y
     bpy.context.view_layer.update()
-    sheath = next(obj for obj in found[("J7", "1", wires.MODEL)] if obj.type == "MESH")
+    sheath = next(obj for obj in found[("J7", "1", wires.MODEL)] if obj.type == "MESH"
+                  and obj.get(wire_libraries.CORE) is None)
     place = np.array(sheath.matrix_world)
     lines = []
     for core, x in zip(order, ACROSS):
@@ -162,9 +172,9 @@ def main():
     assert all(setting(*core).cable_length_mm == 80.0 for core in order)
     assert solder.last_build("THT")["joints"] == joints
 
-    # J8 leaving: J7's cable too few wires again, J8 a twisted pair again
+    # J8 leaving: J7's cable on with its two, J8 a twisted pair again
     setting("J8").cable = "NO_CABLE"
-    assert wires.cable_note(setting("J7")).endswith("has 4 cores; J7 has 2 wires: single wires")
+    assert wires.cabled(setting("J7")) and not wires.cabled(setting("J8"))
     assert wires.last_pair(setting("J8").footprint_id, setting("J8").pad_id) is not None
     # J7 off the cable: J8's join says it has none
     setting("J8").cable = wires.JOIN + j7_id

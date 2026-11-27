@@ -1,8 +1,8 @@
-"""Headless Blender checks of wires bent by hand (wire_paths.py, the Wires tab's "Bend by
-hand"): each plain wire runs on along a path curve of its own past its lead, a twisted pair
+"""Headless Blender checks of wires bent by hand (wire_paths.py: every wire is drawn along a
+path): each plain wire runs on along a path curve of its own past its lead, a twisted pair
 along one path for both; drawn by Geometry Nodes on the wire's own objects (no seam); the
 path kept when shaped by hand (a KiCad update, its part gone and back), its length the wire's
-Length, a Length typed moving its end; a click selecting it; the switch off: wires as before.
+Length, a Length typed moving its end; a click selecting it; the cut judging what it draws.
 
 blender --background --factory-startup --python tests/blender/run_wire_bend.py
 """
@@ -78,14 +78,10 @@ def main():
     data = json.loads(FIXTURE.read_text(encoding="utf-8"))
     load(data)
     joints = solder.last_build("THT")["joints"]
-    before = {key: np.array([v.co for v in obj.data.vertices]) for key, obj in pieces().items() if key[0] in ("J1", "J2")}
-    assert not any(obj.get(wires.PIECE) == wire_paths.PATH for obj in state.board.collection.all_objects)
 
-    # Bend by hand on: J2's wire runs on along its path, drawn by Geometry Nodes on its own objects
-    scene.kileido_wires_bendable = True
+    # J2's wire runs on along its path, drawn by Geometry Nodes on its own objects
     found = pieces()
     item = setting("J2")
-    length_before = item.length_mm
     path = wire_paths.find(item.footprint_id, item.pad_id)
     assert path is not None and path.type == "CURVE" and not wire_paths.shaped(path)
     assert path.parent == found[("J2", "1", "jacket")].parent and wires.bent(item) == path
@@ -93,10 +89,13 @@ def main():
     assert jacket.modifiers.get(wire_paths.MODIFIER) and conductor.modifiers.get(wire_paths.MODIFIER)
     co, uv = drawn(jacket)
     assert len(co) > 1000 and uv == ["kls_wire"], (len(co), uv)
-    for obj in (jacket, conductor):  # in the wire's own material (its colour, Transparent jackets)
+    # in the wire's own material (its colour, Transparent jackets); a tinned conductor's copper
+    # showing past its tinned end (a cut end)
+    for obj in (jacket, conductor):
         evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
         held = [material.original for material in evaluated.to_mesh().materials]
-        assert held == [obj.data.materials[0]], (obj.name, held)
+        inner = [state.board.materials[wires.BARE_KEY]] if obj == conductor else []
+        assert held == [obj.data.materials[0], *inner], (obj.name, held)
         evaluated.to_mesh_clear()
     ends = [np.array(point.co) for point in path.data.splines[0].bezier_points]
     line = rings(jacket)
@@ -105,8 +104,9 @@ def main():
     assert np.linalg.norm(tip[-1] - ends[-1]) > 0.5 * wire_paths.STUB_M  # its conductor's cut end shows past it
     # Length: the lead's and the path's together
     assert math.isclose(jacket[wire_paths.LEAD] + wire_paths.length_of(path), item.length_mm * 1e-3, rel_tol=1e-6)
-    # down through the hole as before: the solder alike
-    assert math.isclose(drawn(conductor)[0][:, 2].min(), before[("J2", "1", "conductor")][:, 2].min(), abs_tol=1e-6)
+    # down through the hole as its lead's mesh (what the solder reads): the solder alike
+    lead_z = min(v.co.z for v in conductor.data.vertices)
+    assert math.isclose(drawn(conductor)[0][:, 2].min(), lead_z, abs_tol=1e-6), (drawn(conductor)[0][:, 2].min(), lead_z)
     assert solder.last_build("THT")["joints"] == joints
 
     # Shaped by hand (its end 8 mm aside, up 5 mm): the wire follows; its Length a moment after
@@ -191,6 +191,13 @@ def main():
     jacket = pieces()[("J2", "1", "jacket")]
     pick.select_part(bpy.context, jacket[wires.PAD], jacket)
     assert bpy.context.view_layer.objects.active == path and path.select_get() and jacket.select_get()
+    # while selected, the path is drawn in front of its wire (it runs inside it: Tab shows its points);
+    # behind it again once not
+    bpy.context.view_layer.update()  # (a depsgraph update: wire_paths._front)
+    assert path.show_in_front
+    pick.select_part(bpy.context, None)  # a click on nothing: nothing selected
+    bpy.context.view_layer.update()
+    assert not path.show_in_front
 
     # J1's twisted pair: one path (its first wire's), both wires along it, a jacket apart all along
     one, two = setting("J1", "1"), setting("J1", "2")
@@ -212,14 +219,6 @@ def main():
         end = rings(found[("J1", number, "jacket")])[-1]
         assert np.linalg.norm(end - np.array(point.co)) < 2.5e-3, (number, end, point.co)
 
-    # The switch off: every wire as it was before (J2's Length, which followed its path, set back);
-    # the paths hidden, kept
-    setting("J2").length_mm = length_before
-    scene.kileido_wires_bendable = False
-    after = {key: np.array([v.co for v in obj.data.vertices]) for key, obj in pieces().items() if key[0] in ("J1", "J2")}
-    assert after.keys() == before.keys() and all(np.allclose(after[key], before[key]) for key in before)
-    assert not any(obj.modifiers.get(wire_paths.MODIFIER) for obj in pieces().values() if obj.type == "MESH")
-    assert all(obj.get(wire_paths.PARKED) for obj in bpy.data.objects if obj.get(wires.PIECE) == wire_paths.PATH)
     assert solder.last_build("THT")["joints"] == joints
     print("KLS_WIRE_BEND_OK")
     kileido.unregister()
