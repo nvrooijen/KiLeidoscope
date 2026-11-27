@@ -1089,9 +1089,15 @@ def _draw_wires(layout, scene):
     insulation (an AWG gauge's: greyed while the footprint gives the wire), finish, conductor
     (stranded or solid), colour (a picker beside a custom one), direction, Twist with, for a
     wire with a pair Twists per cm (greyed while they do not twist, with why: wires.twist_note),
-    and length."""
+    and length; a gauge too thick for its hole in red, with why (wires.fit_note). What a KiCad
+    field sets (wires.field_of) shows as its text, not to be changed here; first, the clicked
+    pad (`_draw_clicked_pad`) and KiCad fields that give no wire (wires.field_notes)."""
     layout.label(text="Wires")
     _draw_clicked_pad(layout)
+    for label, why in wires.field_notes() if board.loaded else ():
+        box = layout.box()
+        box.label(text=label, icon="ERROR")
+        _draw_wrapped(box, why, icon="BLANK1", margin=COLUMN_WRAP_MARGIN_PX)
     rows = wires.listing() if board.loaded else []
     if not rows:
         _draw_wrapped(layout.box(), "No wires on this board. KiCad's wire footprints (Connector_Wire, SolderWire) "
@@ -1099,7 +1105,9 @@ def _draw_wires(layout, scene):
         return
     for label, item in rows:
         box = layout.box()
-        if item.added:  # a wire added to a clicked pad: it can go again
+        field = wires.field_of(item)  # (its name, the settings it fixes, the words it does not take)
+        fixed = field[1] if field is not None else {}
+        if item.added and field is None:  # a wire added to a clicked pad: it can go again
             head = box.row(align=True)
             head.label(text=label)
             button = head.operator(wires.KILEIDO_OT_wire_remove.bl_idname, text="", icon="X", emboss=False)
@@ -1107,21 +1115,35 @@ def _draw_wires(layout, scene):
         else:
             box.label(text=label)
         column = box.column(align=True)
+        too_thick = wires.fit_note(item)
         for name, text in (("gauge", "Gauge"), ("insulation", "Insulation"), ("finish", "Finish"),
                            ("conductor", "Conductor"), ("colour", "Colour"), ("direction", "Direction"),
                            *wires.pair_rows(item), ("length_mm", "Length (mm)")):
             line = column.split(factor=0.4, align=True)
-            line.active = ((name != "insulation" or item.gauge != "FOOTPRINT")
+            line.active = ((name != "insulation" or fixed.get("gauge", item.gauge) != "FOOTPRINT")
                            and (name != "twists_per_cm" or wires.twisted(item)))
+            line.alert = name == "gauge" and too_thick is not None
             line.label(text=text)
-            custom = name == "colour" and item.colour == "CUSTOM"
+            colour = fixed.get("colour", item.colour)
+            if name in fixed:  # KiCad's field sets it
+                shown = wires.field_text(name, fixed[name])
+                if name == "colour" and colour == "CUSTOM":
+                    shown += " " + wires.field_text("custom_colour", fixed["custom_colour"])
+                line.label(text=shown, icon="LOCKED")
+                continue
+            custom = name == "colour" and colour == "CUSTOM"
             line = line.row(align=True) if custom else line
             line.prop(item, name, text="")
             if custom:
                 line.prop(item, "custom_colour", text="")
-        note = wires.twist_note(item)
-        if note:
-            _draw_wrapped(box, note, margin=COLUMN_WRAP_MARGIN_PX)
+        notes = [(too_thick, "ERROR"), (wires.twist_note(item), "INFO")]
+        if field is not None:
+            notes.append((f"Set by KiCad's field \u201c{field[0]}\u201d" if fixed else None, "LOCKED"))
+            notes.append((f"\u201c{field[0]}\u201d: not understood: {', '.join(field[2])}" if field[2] else None,
+                          "ERROR"))
+        for note, icon in notes:
+            if note:
+                _draw_wrapped(box, note, icon=icon, margin=COLUMN_WRAP_MARGIN_PX)
 
 
 def _draw_clicked_pad(layout):
@@ -2626,7 +2648,6 @@ def register():
     findings_draw.install()
     findings_markers.install()
     solder.install()
-    wires.install()  # stranded conductors draw every strand while the cut plane is on
     bpy.app.handlers.load_post.append(_file_loaded)
     bpy.app.handlers.frame_change_pre.append(phase.on_frame)
     bpy.types.TOPBAR_MT_file_import.append(_menu_import)
@@ -2669,7 +2690,6 @@ def unregister():
     findings_draw.uninstall()
     findings_markers.uninstall()
     solder.uninstall()
-    wires.uninstall()
     edge_plating.uninstall()
     for name in _scene_properties():
         delattr(bpy.types.Scene, name)

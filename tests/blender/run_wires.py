@@ -15,6 +15,7 @@ from pathlib import Path
 
 import bpy
 import numpy as np
+from mathutils import Vector
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
@@ -104,7 +105,7 @@ def main():
     for piece, across in (("conductor", 0.9e-3), ("jacket", 2.1e-3)):
         size = found[("J1", "1", piece)].dimensions
         assert math.isclose(min(size), across, rel_tol=0.02), (piece, tuple(size))
-    # Closed and turned outward, so the cut plane opens them
+    # Closed and turned outward
     assert all(closed(obj) and signed_volume(obj) > 0 for obj in found.values())
     # Coloured from the nets: BAT+ and VIN red, BAT-, GND and 0V black, VOUT the sequence's first;
     # the conductor is the solder's metal
@@ -126,10 +127,40 @@ def main():
     assert ends["J2"] < -thickness and ends["J3"] > 0, ends  # J2 runs off underneath, J3 on top
     assert [wires.default_colour(net, 0) for net in ("GND", "/power/VBAT", "USB_D-", "SDA")] == \
         ["black", "red", "black", "white"]
-    # The cut plane takes the wire materials in while it is on
+    # Wires have no cross-section: the cut plane leaves them whole (their materials out of it, no
+    # section stage), while it cuts the board and the solder round them
     scene.kileido_cut = True
-    assert all(cut.NODE in board.materials[key].node_tree.nodes for key in ("wire:tinned", "wire:jacket:red"))
+    for key in ("wire:tinned", "wire:jacket:red", "wire:jacket:black"):
+        assert board.materials[key] not in cut.materials(), key
+        assert not {cut.NODE, cut.SECTION_INSIDE} & set(board.materials[key].node_tree.nodes.keys()), key
+    assert cut.NODE in board.materials["solder_reflowed"].node_tree.nodes
+    # ... and those lying wholly on its removed side are hidden (they would stand whole in front
+    # of the cut). The plane through J1 pad 1's hole: that wire shows (its joint is in the cut);
+    # flipped, the other side's go; off, every wire shows
+    bpy.context.view_layer.update()
+    tip = found[("J1", "1", "conductor")].matrix_world @ Vector(np.mean(
+        [tuple(vertex.co) for vertex in found[("J1", "1", "conductor")].data.vertices[:wires.SIDES]], axis=0))
+    cut.place("X")
+    bpy.data.objects[cut.PLANE].location.x = tip.x
+    hidden = {}
+    for flip in (False, True):
+        scene.kileido_cut_flip = flip
+        bpy.context.view_layer.update()  # (the plane's matrix, as the cut reads it)
+        cut.push()
+        _, origin, normal = cut.plane_state()
+        for key, obj in found.items():
+            co = np.array([tuple(obj.matrix_world @ vertex.co) for vertex in obj.data.vertices])
+            beyond = ((co - np.array(origin)) @ np.array(normal)).min() > 0
+            twin = found[(*key[:2], "jacket" if key[2] == "conductor" else "conductor")]
+            twin_co = np.array([tuple(twin.matrix_world @ vertex.co) for vertex in twin.data.vertices])
+            away = beyond and ((twin_co - np.array(origin)) @ np.array(normal)).min() > 0
+            assert obj.hide_get() == away and obj.hide_render == away, (flip, key)
+        assert not found[("J1", "1", "conductor")].hide_get() and not found[("J1", "1", "jacket")].hide_get()
+        hidden[flip] = {key[:2] for key, obj in found.items() if obj.hide_get()}
+    assert ("J1", "2") in hidden[False] | hidden[True] and not hidden[False] & hidden[True], hidden
+    scene.kileido_cut_flip = False
     scene.kileido_cut = False
+    assert not any(obj.hide_get() or obj.hide_render for obj in found.values())
     # KiCad names a 3D model it does not ship: no missing-model box over the wires
     assert frame.get(wires.WIRED) == 1
     box = components.find(components.PLACEHOLDER, frame["kls_id"])

@@ -4,8 +4,8 @@ holes, J2/J3 strain relief, J4/J5 flat on KiCad's SMD wire pads).
 
 The conductor's mesh stays the bundle's round outline, which the solder takes as the pin; a
 Geometry Nodes modifier draws it: round and solid where solder wicks (and all along a tinned
-stripped end), a bare stripped end's outer strands round a core, a core inside the jacket,
-every strand as a repeated tile while the cut plane is on.
+stripped end), a bare stripped end's outer strands round a core, a core inside the jacket. The
+cut plane leaves them as they are (wires have no cross-section).
 
 blender --background --factory-startup --python tests/blender/run_wire_strands.py
 """
@@ -42,7 +42,7 @@ def setting(reference, number):
 
 
 def inputs(obj):
-    """The strands modifier's inputs by name (numbers and the Cut switch)."""
+    """The strands modifier's inputs by name."""
     modifier = obj.modifiers[wires.STRANDS_MODIFIER]
     return {item.name: nodes.modifier_value(modifier, item.identifier)
             for item in modifier.node_group.interface.items_tree
@@ -135,8 +135,8 @@ def from_line(points, line):
 
 
 def tiles(values, total):
-    """How many tiles the modifier lays (as its group does: Solid to Strip, or the end with the cut)."""
-    span = (total if values["Cut"] else values["Strip"]) - values["Solid"]
+    """How many tiles the modifier lays (as its group does: Solid to Strip)."""
+    span = values["Strip"] - values["Solid"]
     return math.ceil(span / values["Tile"] - 1e-6) if span > 1e-7 else 0
 
 
@@ -144,10 +144,9 @@ def strand_pieces(shape, obj):
     """The pieces that are strands: not the wicked part (at the tip) nor the core (to the far end)."""
     line = axis(obj)
     others = set(range(shape["piece"].max() + 1))
-    for first, end in ((True, line[0]), (False, line[-1])):
+    for end in (line[0], line[-1]):
         nearest = int(np.argmin(np.linalg.norm(shape["co"] - end, axis=1)))
-        if first or not inputs(obj)["Cut"]:
-            others.discard(int(shape["piece"][nearest]))
+        others.discard(int(shape["piece"][nearest]))
     return np.array(sorted(others))
 
 
@@ -197,7 +196,7 @@ def main():
     assert wires.footprint_gauge(found[("J5", "1")].parent, 0.65e-3) == 24
     for key, obj in found.items():
         values = inputs(obj)
-        assert values["Count"] == 7 and not values["Cut"], (key, values)
+        assert values["Count"] == 7 and "Cut" not in values, (key, values)
         assert math.isclose(values["Solid"], values["Strip"]), (key, values)  # pre-tinned: solid to the jacket
         shape = drawn(obj)
         assert shape["piece"].max() == 1, (key, shape["piece"].max())  # the solid stripped end and the core
@@ -236,24 +235,16 @@ def main():
     assert lowest > float(joint[:, 2].max()), (lowest, float(joint[:, 2].max()))
     assert solder.last_build("THT")["joints"] == 4
 
-    # The cut plane on: every strand, from the wicked part to the wire's end, no core; each tile's
-    # strands run on into the next's
+    # The cut plane on: the conductor drawn just as it was (wires have no cross-section)
     scene.kileido_cut = True
     bpy.context.view_layer.update()
-    values = inputs(obj)
-    assert values["Cut"], values
-    shape = drawn(obj)
-    check_closed(shape, "cut")
-    strands = strand_pieces(shape, obj)
-    # one closed tube a strand: the tiles' ends welded, so each helix runs on into the next tile
-    assert tiles(values, total) > 10 and len(strands) == 7, (tiles(values, total), len(strands))
-    assert shape["piece"].max() + 1 == len(strands) + 1 and caps_outward(shape)
+    cut_open = drawn(obj)
+    assert np.array_equal(cut_open["co"], shape["co"]) and cut_open["piece"].max() == shape["piece"].max()
     scene.kileido_cut = False
     bpy.context.view_layer.update()
-    assert not inputs(obj)["Cut"] and drawn(obj)["piece"].max() + 1 == 6 + 2
 
     # Real stranding: an AWG gauge's count for its insulation, the bundle as wide as its strands make it;
-    # what 30 mm of each draws, tinned and bare, the cut off and on
+    # what 30 mm of each draws, tinned and bare
     assert math.isclose(item.length_mm, 30.0)
     counts = {}
     for insulation, gauge, count, strand in (("UL1007", 22, 7, 0.254e-3), ("SILICONE", 22, 60, 0.08e-3),
@@ -261,28 +252,22 @@ def main():
         item.gauge, item.insulation = f"AWG{gauge}", insulation
         for finish in ("TINNED", "BARE"):
             item.finish = finish
-            for on in (False, True):
-                scene.kileido_cut = on
-                bpy.context.view_layer.update()
-                obj = conductors()[("J1", "1")]
-                values = inputs(obj)
-                assert values["Count"] == count and math.isclose(values["Strand"], 0.5 * strand, rel_tol=1e-4)
-                diameter = strand * wires.bundle_size(count)
-                assert math.isclose(2 * values["Radius"], diameter, rel_tol=1e-4)
-                shape = drawn(obj)
-                counts[(f"{gauge} AWG {insulation}", finish, "cut on" if on else "cut off")] = shape["count"]
-                if count <= 60:
-                    check_closed(shape, (gauge, insulation, finish, on))
-                    total = float(np.linalg.norm(np.diff(axis(obj), axis=0), axis=1).sum())
-                    drawn_count = count if on else wires.strand_rings(count, diameter / strand)[0][0]
-                    expected = drawn_count if on or finish == "BARE" else 0
-                    found = len(strand_pieces(shape, obj))
-                    assert found == expected, (gauge, finish, on, found)
-                if on and finish == "BARE" and count == 7:  # 7/30: 3 strands across, 0.76 mm
-                    across = 2.0 * from_line(shape["co"], axis(obj)).max()
-                    assert abs(across / (3 * 0.254e-3) - 1.0) < 0.02, across
+            obj = conductors()[("J1", "1")]
+            values = inputs(obj)
+            assert values["Count"] == count and math.isclose(values["Strand"], 0.5 * strand, rel_tol=1e-4)
+            diameter = strand * wires.bundle_size(count)
+            assert math.isclose(2 * values["Radius"], diameter, rel_tol=1e-4)
+            shape = drawn(obj)
+            counts[(f"{gauge} AWG {insulation}", finish)] = shape["count"]
+            if count <= 60:
+                check_closed(shape, (gauge, insulation, finish))
+                expected = wires.strand_rings(count, diameter / strand)[0][0] if finish == "BARE" else 0
+                found = len(strand_pieces(shape, obj))
+                assert found == expected, (gauge, finish, found)
+            if finish == "BARE" and count == 7:  # 7/30: its outer ring 3 strands across, 0.76 mm
+                across = 2.0 * from_line(shape["co"], axis(obj)).max()
+                assert abs(across / (3 * 0.254e-3) - 1.0) < 0.02, across
         assert solder.last_build("THT")["joints"] == 4 and solder.last_build("HAND")["joints"] == 2
-    scene.kileido_cut = False
     print("KLS_STRAND_VERTICES", json.dumps({" · ".join(key): value for key, value in counts.items()}))
 
     # Solid: today's tube, the gauge's solid conductor, drawn as it is

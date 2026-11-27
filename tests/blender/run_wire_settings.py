@@ -72,9 +72,9 @@ def colour_of(material):
     return tuple(emission.inputs["Color"].default_value)[:3]
 
 
-def section_of(material):
-    """The colour a cut through it shows (linear)."""
-    return tuple(material.node_tree.nodes[cut.SECTION_INSIDE].inputs["Color"].default_value)[:3]
+def sectioned(material):
+    """Whether a cut would draw a section of it (no wire's: the cut leaves wires whole)."""
+    return cut.SECTION_INSIDE in material.node_tree.nodes or cut.NODE in material.node_tree.nodes
 
 
 def close(a, b, tol=1e-4):
@@ -156,15 +156,14 @@ def main():
         across(found[("J1", "1", "jacket")])
     kept(others, "1")
 
-    # Finish: a bare copper conductor, its own material; the cut through either shows copper
+    # Finish: a bare copper conductor, its own material; neither has a section
     one.finish = "BARE"
     found = pieces()
     bare = found[("J1", "1", "conductor")].data.materials[0]
     assert bare == materials["wire:bare"] and bare != materials["wire:tinned"]
     assert close(colour_of(bare), shading.srgb_to_linear(wires.COPPER))
     assert close(colour_of(materials["wire:tinned"]), shading.srgb_to_linear(wires.TINNED))
-    copper = shading.srgb_to_linear(wires.SECTION_COPPER)
-    assert close(section_of(bare), copper) and close(section_of(materials["wire:tinned"]), copper)
+    assert not sectioned(bare) and not sectioned(materials["wire:tinned"])
     assert found[("J1", "1", "jacket")].data.materials[0] == materials["wire:jacket:red"]
     assert math.isclose(across(found[("J1", "1", "conductor")]), awg(22), rel_tol=0.02)
     kept(others, "1")
@@ -182,7 +181,7 @@ def main():
     jacket = pieces()[("J1", "1", "jacket")].data.materials[0]
     assert jacket == materials["wire:jacket:#ff8000"], [key for key in materials if key.startswith("wire:")]
     orange = shading.srgb_to_linear((1.0, 128 / 255, 0.0))
-    assert close(colour_of(jacket), orange) and close(section_of(jacket), orange)
+    assert close(colour_of(jacket), orange) and not sectioned(jacket)
     kept(others, "1")
     # A colour dragged in the picker: a custom material no wire uses goes when the next is made
     name = jacket.name
@@ -222,6 +221,14 @@ def main():
     assert found[("J1", "2", "jacket")].data.materials[0] == materials["wire:jacket:blue"]
     kept(others, "2")
     assert solder.last_build("THT")["joints"] == joints, solder.last_build("THT")
+    # ... too thick for J1's 1.15 mm hole (a solid 16 AWG conductor is 1.29 mm): the column says so, its
+    # Gauge in red; 22 AWG (0.64 mm) fits
+    assert wires.fit_note(two) == "Too thick for its hole: a 1.29 mm conductor in a 1.15 mm drill", wires.fit_note(two)
+    assert wires.fit_note(one) is None
+    log = []
+    kileido._draw_wires(FakeLayout(log), scene)
+    assert any(entry[0] == "label" and entry[1].startswith("Too thick for its hole") for entry in log), \
+        [entry for entry in log if entry[0] == "label"]
 
     # A second snapshot keeps each wire's settings and what they built
     rows = len(scene.kileido_wires)

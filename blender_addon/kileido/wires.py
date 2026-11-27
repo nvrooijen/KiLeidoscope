@@ -24,15 +24,16 @@ A wire is two closed meshes, children of its footprint's frame (components.attac
 follow it: the conductor, with the contacts role, which the through-hole solder takes as the
 pin in the hole (solder._parts reads wires by WIRE_FOOTPRINT), and the jacket. Neither is a
 model part: board.model_objects_by_fp belongs to KiCad's models and library parts, and is
-cleared, hidden and rewritten by their code. Both are closed, so the cut plane opens them
-(cut.inside_as_section).
+cleared, hidden and rewritten by their code. Wires have no cross-section: the cut plane leaves
+them whole (cut.materials), so what makes a wire's look need not be a closed solid; a wire
+lying wholly on the removed side is hidden (`follow_cut`), not left standing in front of the cut.
 
 A stranded conductor (the default; Conductor: Solid is one tube) keeps that mesh as the
 bundle's round outline the solder takes as the pin, never drawn: a Geometry Nodes modifier
 draws in its place the gauge's typical strands (STRANDING) as one tile repeated along it
 (`_strands`): round and solid where solder wicks between them (and all along a tinned one's
 stripped end), the outer ring round a plain core where a bare one shows them, a plain core
-inside the jacket; every strand while the cut plane is on.
+inside the jacket.
 """
 
 import functools
@@ -60,6 +61,7 @@ PAD_FILL = 0.5  # a wire pad's wire: the largest of KICAD_WIRES whose conductor 
 DRILL_CLEAR_M = 0.2e-3  # a clicked pad's wire: its conductor this much narrower than the drill at least
                         # (KiCad's own wire footprints: 0.2 to 0.35 mm; 0.9 mm in a 1.15 mm drill)
 FOOTPRINT, PAD, PIECE, KEY = solder.WIRE_FOOTPRINT, "kls_wire_pad", "kls_wire_piece", solder.WIRE_KEY
+CUT_AWAY = "kls_cut_away"  # on a wire object: hidden, lying wholly on the cut plane's removed side (`follow_cut`)
 FLAT = solder.WIRE_FLAT  # on a flat wire's objects: its pad takes a hand-soldered joint
 FLAT_FILM_M = 20e-6  # solder under a flat wire's conductor, on the pad
 FLAT_TIP = 0.1  # a flat wire's tip this much of the pad's length short of its far end
@@ -69,7 +71,7 @@ WIRED = "kls_wired"  # on a footprint's frame while it has wires: no missing-mod
 CONDUCTOR, JACKET = "conductor", "jacket"
 JACKET_ROLE = "jacket"  # a role the solder reads as body, never as metal (solder._metal_tree)
 VERSION = 4  # of the geometry below: a change builds every wire again
-JACKET_GAP_M = 10e-6  # between the conductor and the jacket's inside (a cut shows each its own section)
+JACKET_GAP_M = 10e-6  # between the conductor and the jacket's inside: no faces shared, no flicker
 
 STRIP_GAP_M = 1.0e-3  # bare conductor between the pad and the jacket
 PROTRUDE_M = 1.0e-3  # the conductor past the solder side's face
@@ -113,7 +115,6 @@ TINNED = (0.80, 0.80, 0.77)  # tin over the strands
 TINNED_KEY = "wire:tinned"
 TIN_ROUGHNESS = 0.35
 COPPER = (0.80, 0.48, 0.30)  # the strands themselves
-SECTION_COPPER = tuple(0.8 * c for c in COPPER)  # what a cut through the conductor shows (tin is microns thin)
 JACKET_ROUGHNESS = 0.45  # PVC
 
 
@@ -247,7 +248,7 @@ RIDGE_STEPS = 4  # points along a wicked part per ridge it turns past
 TILE_MAX_M, TILE_MIN_M, TILE_BENDS, TILE_TURN_DEG = 1.0e-3, 0.1e-3, 8.0, 10.0
 TILE_WELD_M = 1e-7  # a tile's strand ends this near the next's are welded: one closed tube each strand
 CORE_SIDES = 16  # the plain core under the outer strands and inside the jacket
-STRANDS_GROUP = "KLS_WireStrands_v2"  # the Geometry Nodes group drawing a stranded conductor
+STRANDS_GROUP = "KLS_WireStrands_v3"  # the Geometry Nodes group drawing a stranded conductor (v3: no Cut)
 STRANDS_MODIFIER = "KLS wire strands"
 AXIS, AXIS_START = "kls_axis", "kls_axis_start"  # on a stranded conductor's mesh: each ring's middle, its first point
 AXIS_CUTS = "kls_axis_cuts"  # and the points added between it and the next ring's (a wicked part's ridges)
@@ -394,6 +395,135 @@ def clicked():
     return label, frame["kls_id"], _clicked["pad"], offer(frame, _clicked["pad"])
 
 
+# A KiCad footprint field sets a pad's wire, and wins over the Wires column (decided
+# 2026-11-27): "KiLeidoscope Wire 1" = "22 AWG red silicone 50 mm", its words in any order; on a
+# footprint that is no wire footprint it adds the wire too, where the pad can take one
+WIRE_FIELD = re.compile(r"^\s*kileidoscope\s+wire\s+(?P<pad>\S+)\s*$", re.IGNORECASE)
+AIMED = "kls_aimed"  # on an added wire's settings: its Direction was aimed away from its footprint once
+_FIELD_WORDS = {"pvc": ("insulation", "UL1007"), "ul1007": ("insulation", "UL1007"),
+                "silicone": ("insulation", "SILICONE"), "solid": ("conductor", "SOLID"),
+                "stranded": ("conductor", "STRANDED"), "bare": ("finish", "BARE"), "tinned": ("finish", "TINNED"),
+                **{name: ("colour", name.upper()) for name in COLOURS}}
+AREA_REACH = 0.5 * math.log(1.6)  # an area in mm² takes the AWG gauge nearest it, half a step off at most
+_FIELD_NUMBERS = (  # (pattern, kind), in turn: an area's "mm2" before a length's "mm"
+    (re.compile(r"(?<![\w.])(\d+)\s*-?\s*awg\b|\bawg\s*-?\s*(\d+)(?![\w.])"), "awg"),
+    (re.compile(r"(?<![\w.])(\d+(?:[.,]\d+)?)\s*(?:mm²|mm2|sqmm|sq\.?\s*mm)(?!\w)"), "area"),
+    (re.compile(r"(?<![\w.])([-+]?\d+(?:[.,]\d+)?)\s*(?:°|deg\b|degrees?\b)"), "angle"),
+    (re.compile(r"(?<![\w.])(\d+(?:[.,]\d+)?)\s*(mm|cm)\b"), "length"),
+    (re.compile(r"#[0-9a-f]{6}\b"), "hex"),
+)
+
+
+def parse_field(value):
+    """A "KiLeidoscope Wire" field's value: ({setting: value, as KILEIDO_PG_wire holds it},
+    the words it does not take). Gauge: "22 AWG" (30 to 10, even), or an area in mm² ("0.5
+    mm2": the AWG gauge nearest it); a colour's name or "#rrggbb"; PVC (UL 1007) or silicone;
+    solid or stranded; bare or tinned; a length ("50 mm", "5 cm"); a direction ("90°", "-45
+    deg")."""
+    rest, fixed, unknown = str(value).casefold().replace("ul 1007", "ul1007"), {}, []
+
+    def take(found, kind):
+        if kind == "hex":
+            fixed["colour"] = "CUSTOM"
+            fixed["custom_colour"] = tuple(int(found.group(0)[at:at + 2], 16) / 255 for at in (1, 3, 5))
+            return " "
+        number = float((found.group(1) or found.group(2) if kind == "awg" else found.group(1)).replace(",", "."))
+        if kind == "length":
+            number *= 10.0 if found.group(2) == "cm" else 1.0
+        nearest = min(AWG_GAUGES, key=lambda gauge: abs(math.log(max(number, 1e-9) / _awg_area(gauge))))
+        if kind == "awg" and number in AWG_GAUGES:
+            fixed["gauge"] = f"AWG{int(number)}"
+        elif kind == "area" and number > 0 and abs(math.log(number / _awg_area(nearest))) <= AREA_REACH:
+            fixed["gauge"] = f"AWG{nearest}"
+        elif kind == "angle":
+            fixed["direction"] = round(math.remainder(math.radians(number), 2.0 * math.pi), 6)
+        elif kind == "length" and 1.0 <= number <= 5000.0:
+            fixed["length_mm"] = number
+        else:
+            unknown.append(found.group(0).strip())
+        return " "
+
+    for pattern, kind in _FIELD_NUMBERS:
+        rest = pattern.sub(lambda found, kind=kind: take(found, kind), rest)
+    for word in re.split(r"[\s,;]+", rest):
+        if word and word in _FIELD_WORDS:
+            fixed[_FIELD_WORDS[word][0]] = _FIELD_WORDS[word][1]
+        elif word:
+            unknown.append(word)
+    return fixed, unknown
+
+
+def _awg_area(gauge):
+    """An AWG gauge's cross section (mm²)."""
+    return math.pi / 4 * (awg_diameter(gauge) * 1e3) ** 2
+
+
+def _field(frame, pad_id):
+    """The pad's "KiLeidoscope Wire <its number>" field on its footprint: (the field's name,
+    its value), or None."""
+    number = frame.get("kls_pads", {}).get(pad_id, ("",))[0]
+    for name, value in dict(frame.get("kls_fields", {})).items():
+        found = WIRE_FIELD.match(name)
+        if found and number and found["pad"] == str(number):
+            return name, str(value)
+    return None
+
+
+def field_of(item):
+    """A wire's KiCad field, for the Wires column: (its name, {setting: value} it fixes, the
+    words it does not take), or None."""
+    frame = components.find(components.FRAME, item.footprint_id)
+    found = _field(frame, item.pad_id) if frame is not None else None
+    return None if found is None else (found[0], *parse_field(found[1]))
+
+
+def _field_pads(frame):
+    """A footprint's pads its "KiLeidoscope Wire" fields name, in their numbers' order, and
+    those fields' names that name no pad of it."""
+    pads = frame.get("kls_pads", {})
+    numbers = {str(number): pad_id for pad_id, (number, _) in pads.items()}
+    named, missing = [], []
+    for name in dict(frame.get("kls_fields", {})):
+        found = WIRE_FIELD.match(name)
+        if found and found["pad"] in numbers:
+            named.append(numbers[found["pad"]])
+        elif found:
+            missing.append(name)
+    return sorted(set(named), key=lambda pad_id: _number_order(pads[pad_id][0])), missing
+
+
+class _Settings:
+    """A wire's settings as they stand: its KiCad field's (`fixed`) over its own (`item`)."""
+
+    def __init__(self, item, fixed):
+        self._item, self._fixed = item, fixed
+
+    def __getattr__(self, name):
+        return self._fixed[name] if name in self._fixed else getattr(self._item, name)
+
+
+def field_text(name, value):
+    """How the Wires column shows a setting a KiCad field fixes."""
+    items = {"gauge": GAUGE_ITEMS, "insulation": INSULATION_ITEMS, "finish": FINISH_ITEMS,
+             "conductor": CONDUCTOR_ITEMS, "colour": COLOUR_ITEMS}.get(name)
+    if items is not None:
+        return next((entry[1] for entry in items if entry[0] == value), str(value))
+    if name == "custom_colour":
+        return _hex(value)
+    if name == "direction":
+        return f"{math.degrees(value):g}°"
+    return f"{value:g}"
+
+
+_field_notes = {}  # board key -> [(label, why)]: KiCad fields that give no wire
+
+
+def field_notes():
+    """The board's "KiLeidoscope Wire" fields that give no wire, for the Wires column: [(the
+    footprint and field, why)]."""
+    return list(_field_notes.get(_board_key(), ()))
+
+
 def _drill(pad_id):
     """A pad's plated drill, or None (an SMD pad, a hole that is not plated)."""
     obj = lookup(owned_name(f"KLS F.Cu drill {pad_id}"))
@@ -413,9 +543,20 @@ def offer(frame, pad_id):
     reference = frame.get("kls_reference", "?")
     if wire_spec(frame) or pad_spec(frame):
         return f"{reference} is a KiCad wire footprint: each of its pads has its wire"
+    found = _field(frame, pad_id)
+    if found is not None:
+        why = _cannot(frame, pad_id)
+        return f"KiCad's field \u201c{found[0]}\u201d " + (f"gives it no wire: {why}" if why
+                                                             else "gives its wire (below)")
     item = setting(frame["kls_id"], pad_id)
     if item is not None and item.added:
         return "It has a wire (below)"
+    return _cannot(frame, pad_id)
+
+
+def _cannot(frame, pad_id):
+    """Why a pad can take no wire of its own (a clicked one, a KiCad field's), or None."""
+    reference = frame.get("kls_reference", "?")
     if lookup(owned_name(f"KLS F.Cu drill {pad_id}")) is None:
         return "Only plated through-hole pads take a wire so far"
     if _drill(pad_id) is None:
@@ -443,15 +584,23 @@ def add(footprint_id, pad_id):
     found = footprints.pad(pad_id)
     if found is None or found[0]["kls_id"] != footprint_id or offer(found[0], pad_id) is not None:
         return None
-    frame = found[0]
     item = setting(footprint_id, pad_id, create=True)
-    local = frame.matrix_basis.inverted() @ _drill(pad_id).location
-    away = math.hypot(local.x, local.y)
-    # Direction turns the frame's -Y (KiCad's +Y) to (sin, -cos): away from the origin
-    item["direction"] = round(math.atan2(local.x, -local.y), 6) if away > ALIGN_M else 0.0  # (no update)
     item.added = True
-    _length_changed(item, None)
+    _length_changed(item, None)  # (its Direction aimed there: `_aim`)
     return setting(footprint_id, pad_id)  # found again: adding to Scene.kileido_wires may move its items
+
+
+def _aim(frame, pad_id, drill):
+    """A new wire of its own on a pad (a clicked one, a KiCad field's) heads away from its
+    footprint's origin (along the footprint's way when the pad is on it): its Direction set
+    once (AIMED), then as the user or a field leaves it."""
+    item = setting(frame["kls_id"], pad_id, create=True)
+    if item is None or item.get(AIMED):
+        return
+    local = frame.matrix_basis.inverted() @ drill.location
+    # Direction turns the frame's -Y (KiCad's +Y) to (sin, -cos): away from the origin
+    item["direction"] = round(math.atan2(local.x, -local.y), 6) if math.hypot(local.x, local.y) > ALIGN_M else 0.0
+    item[AIMED] = 1  # (IDProperties: no update)
 
 
 def remove(footprint_id, pad_id):
@@ -571,12 +720,33 @@ def refresh():
     # the order they were (a net's colour from SEQUENCE: an added wire never recolours another)
     work = [(frame, sorted(frame["kls_pads"], key=lambda pad: _number_order(frame["kls_pads"][pad][0])))
             for frame in frames if (wire_spec(frame) or pad_spec(frame)) and frame.get("kls_pads") is not None]
+    notes, fielded = _field_notes.setdefault(_board_key(), []), set()
+    notes.clear()
+    for frame in frames:  # a KiCad field's wire on any other footprint's pad that can take one
+        if wire_spec(frame) or pad_spec(frame) or frame.get("kls_pads") is None:
+            continue
+        named, missing = _field_pads(frame)
+        reference = frame.get("kls_reference", "?")
+        notes.extend((f"{reference}: \u201c{name}\u201d", "No pad of that number") for name in missing)
+        taking = []
+        for pad_id in named:
+            why = _cannot(frame, pad_id)
+            if why:
+                notes.append((f"{reference}: \u201c{_field(frame, pad_id)[0]}\u201d", why))
+            else:
+                taking.append(pad_id)
+                fielded.add((frame["kls_id"], pad_id))
+        if taking:
+            work.append((frame, taking))
     by_id = {frame["kls_id"]: frame for frame in frames}
     for item in getattr(bpy.context.scene, "kileido_wires", ()):
         frame = by_id.get(item.footprint_id) if item.added and item.board == _board_key() else None
-        if frame is not None and not (wire_spec(frame) or pad_spec(frame)) and item.pad_id in frame.get("kls_pads", {}):
+        if (frame is not None and not (wire_spec(frame) or pad_spec(frame)) and item.pad_id in frame.get("kls_pads", {})
+                and (item.footprint_id, item.pad_id) not in fielded):
             work.append((frame, [item.pad_id]))
     wired = set()  # wire footprints with a wire: no missing-model box (a clicked pad's footprint keeps its own)
+    fits = _fits.setdefault(_board_key(), {})
+    fits.clear()
     for frame, pad_ids in work:
         through, flat = wire_spec(frame), pad_spec(frame)
         pads = frame["kls_pads"]
@@ -591,6 +761,8 @@ def refresh():
                 local = to_frame @ Vector(drill.location)
                 reliefs = _reliefs(local, pads, holes, to_frame) if through and through[2] else ()
                 shape = ("through", round(local.x, 9), round(local.y, 9), round(board.thickness_m, 9), reliefs)
+                if not through:  # a clicked pad's, a field's: heading away from the footprint
+                    _aim(frame, pad_id, drill)
                 size = through[:2] if through else drill_spec(drill)
                 route = _route_length(board.thickness_m, size[1], reliefs)
             else:
@@ -604,7 +776,11 @@ def refresh():
                 shape = ("flat", round(float(local[:, 0].mean()), 9), round(float(local[:, 1].max()), 9),
                          round(float(local[:, 1].min()), 9))
                 size, route = flat, _ramp_length(*flat)
-            choice = _choices(frame, pad_id, str(net), sequence, size, route)
+            found = _field(frame, pad_id)
+            choice = _choices(frame, pad_id, str(net), sequence, size, route,
+                              parse_field(found[1])[0] if found is not None else None)
+            if shape[0] == "through":  # the drill fit (`fit_note`)
+                fits[(frame["kls_id"], pad_id)] = (choice["diameter"], min(drill["kls_drill_size"]))
             if shape[0] == "through" and choice["strands"] is not None:  # how far up the solder wicks
                 if layer not in outlines:
                     outlines[layer] = _outlines(layer)
@@ -631,6 +807,7 @@ def refresh():
             if mesh is not None and mesh.users == 0:
                 bpy.data.meshes.remove(mesh)
             changed = True
+    _follow_cut_here(cut.plane_state())  # a wire on the cut plane's removed side hidden
     if changed:
         solder.invalidate()
 
@@ -660,6 +837,18 @@ def pair_rows(item):
 def twisted(item):
     """This wire (`item`: its settings) twists with its pair's other wire."""
     return last_pair(item.footprint_id, item.pad_id) is not None
+
+
+_fits = {}  # board key -> {(footprint id, pad id): (its through-hole wire's conductor, its drill's narrowest; m)}
+
+
+def fit_note(item):
+    """Why a through-hole wire (`item`: its settings) cannot go through its hole as built
+    (its conductor wider than the drill: an AWG gauge too thick for it), for the Wires column; else None."""
+    found = _fits.get(_board_key(), {}).get((item.footprint_id, item.pad_id))
+    if found is None or found[0] <= found[1] + 1e-9:
+        return None
+    return f"Too thick for its hole: a {found[0] * 1e3:.2f} mm conductor in a {found[1] * 1e3:.2f} mm drill"
 
 
 def twist_note(item):
@@ -730,13 +919,14 @@ def _pairs(jobs):
             item[PARTNER] = mark  # (an IDProperty: no update)
 
 
-def _choices(frame, pad_id, net, sequence, size, route):
+def _choices(frame, pad_id, net, sequence, size, route, fixed=None):
     """A wire's settings as they stand: its own (the Wires column: KILEIDO_PG_wire), else
     the defaults: the footprint's wire (`size`: conductor diameter, jacket outside, m), the
     colour its net gives (`sequence`: how many wires before it took one of SEQUENCE), and
     its route (`route`, m) and DEFAULT_RUN_MM long, tinned. An AWG gauge sizes the conductor
     (awg_diameter; stranded, its strands' bundle: STRANDING, `bundle_size`) and the jacket
-    round it (its insulation's wall, WALLS_M). {"diameter",
+    round it (its insulation's wall, WALLS_M). A KiCad field's settings (`fixed`:
+    `parse_field`'s) win over the wire's own. {"diameter",
     "outside", "colour" (a COLOURS name, or "#rrggbb" for a custom one), "length" (m),
     "finish" ("tinned" or "bare"), "direction" (radians; only when turned: a wire on the
     footprint's way keeps its key), "sequenced" (1 when its net's colour is one of SEQUENCE:
@@ -746,6 +936,8 @@ def _choices(frame, pad_id, net, sequence, size, route):
     if item is not None and not item.get("kls_sized"):  # new: its route and DEFAULT_RUN_MM
         item["length_mm"] = max(ROUND_MM, round((route * 1e3 + DEFAULT_RUN_MM) / ROUND_MM) * ROUND_MM)
         item["kls_sized"] = 1  # (set as IDProperties: no update, which would refresh again)
+    if item is not None and fixed:
+        item = _Settings(item, fixed)
     length = (item.length_mm if item is not None else DEFAULT_LENGTH_MM) * 1e-3
     (diameter, outside), colour, finish = size[:2], from_net, "tinned"
     if item is not None:
@@ -838,6 +1030,7 @@ def _wire(frame, pad_id, number, inputs):
         components.attach(obj, frame, Matrix.Identity(4))
         components.rename(obj, name)
         set_visible(obj, True)
+        obj[CUT_AWAY] = 0  # (`refresh` hides it again where the cut plane leaves it)
         board.touched.add(obj.name)
     return True
 
@@ -1208,6 +1401,55 @@ def _tube(points, tangents, radius, inner=0.0):
     return np.concatenate((outer, np.concatenate([point + inner * spoke for point, spoke in frames]))), faces, smooth
 
 
+def follow_cut(scene=None):
+    """The cut plane switched, moved or flipped (cut.push): on every board, a wire lying wholly
+    on the removed side is hidden, as it has no section and would stand whole in front of the
+    cut; one the plane crosses (through its joint, say) or reaching the shown side shows whole.
+    Off, every wire shows."""
+    state = cut.plane_state(scene)
+    for _ in each_loaded():
+        _follow_cut_here(state)
+
+
+def _follow_cut_here(state):
+    """`follow_cut` on the board in use, for the plane's state (cut.plane_state)."""
+    if board.collection is None:
+        return
+    on, origin, normal = state
+    origin, normal = np.array(origin), np.array(normal)
+    pieces = {}
+    for obj in board.collection.all_objects:
+        if obj.get(FOOTPRINT) is not None:
+            pieces.setdefault((obj[FOOTPRINT], obj.get(PAD)), []).append(obj)
+    for wire in pieces.values():
+        removed = on and all(_beyond(obj, origin, normal) for obj in wire)
+        for obj in wire:
+            if bool(obj.get(CUT_AWAY)) != removed:
+                obj[CUT_AWAY] = int(removed)
+                set_visible(obj, not removed)
+
+
+def _beyond(obj, origin, normal):
+    """Every point of the object's mesh on the plane's removed side (`normal` points there)."""
+    count = len(obj.data.vertices)
+    if not count:
+        return True
+    co = np.empty(count * 3, np.float64)
+    obj.data.vertices.foreach_get("co", co)
+    matrix = np.array(_world(obj))
+    return bool(((co.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3] - origin) @ normal).min() > 0.0)
+
+
+def _world(obj):
+    """The object's world matrix from its parents' as they are set now (`matrix_world` waits
+    for the next depsgraph update: a wire just built, a footprint just moved)."""
+    matrix = obj.matrix_basis.copy()
+    while obj.parent is not None:
+        matrix = obj.parent.matrix_basis @ obj.matrix_parent_inverse @ matrix
+        obj = obj.parent
+    return matrix
+
+
 def repaint():
     """The colour mode changed (materials.set_color_mode): each wire material lit (Realistic)
     or flat, as the board's own."""
@@ -1217,25 +1459,26 @@ def repaint():
 
 
 def _surface(key, material):
-    """A wire material's surface for the colour mode now, then its cut face: set_surface
-    links the surface straight to the first stage, past the section's node, which
-    inside_as_section puts back in (as materials.set_color_mode does for the solder). A
-    conductor, tinned or bare, is metal and cuts as copper; a jacket cuts in its colour."""
+    """A wire material's surface for the colour mode now: a conductor, tinned or bare, is
+    metal. No section: set_surface links the surface straight to the first stage, so a
+    section a wire material from before had is left aside, and goes."""
     jacket = key.startswith("wire:jacket:")
     materials.set_surface(material, board.color_mode == "REALISTIC", 0.0 if jacket else 1.0,
                           JACKET_ROUGHNESS if jacket else COPPER_ROUGHNESS if key == BARE_KEY else TIN_ROUGHNESS)
-    cut.inside_as_section(material, _jacket_srgb(key.rpartition(":")[2]) if jacket else SECTION_COPPER)
+    old = material.node_tree.nodes.get(cut.SECTION_INSIDE)
+    if old is not None:
+        material.node_tree.nodes.remove(old)
 
 
 def _material(key, name, colour):
-    """A wire material of this board (board.materials, so X-ray and the cut plane take it),
-    made once and painted for the colour mode now."""
+    """A wire material of this board (board.materials, so X-ray takes it; the cut plane
+    leaves it out: cut.materials), made once and painted for the colour mode now."""
     material = board.materials.get(key)
     if material is None:
         material = materials.make(name, colour)
         board.materials[key] = material
         focus.add_to(material)
-        cut.add_to(material)
+    cut.remove_from(material)  # (a wire material from before took the cut's stage)
     materials.paint(material, colour)
     _surface(key, material)
     return material
@@ -1374,8 +1617,7 @@ def _strands(obj, choice, material, kind, strip):
       point where it starts): the outer ring of strands round a plain core;
     - inside the jacket: the plain core.
 
-    While the cut plane is on (cut.enabled; `_on_depsgraph` keeps the modifier's Cut in step),
-    every strand from the wicked part on instead. The centre line comes from the mesh's rings
+    The centre line comes from the mesh's rings
     (`_tube`'s, SIDES each): each ring's middle on its first point (AXIS, AXIS_START), and how
     many points to add before the next along the wicked part (AXIS_CUTS: its ridges turn
     smoothly). A solid conductor: the modifier gone, the mesh drawn as it is."""
@@ -1428,7 +1670,7 @@ def _strands(obj, choice, material, kind, strip):
             ("Steps", max(2, math.ceil(math.degrees(2.0 * math.pi * tile / lay) / TILE_TURN_DEG) + 1)),
             ("Sides", 12 if strand >= 0.2e-3 else 8 if strand >= 0.1e-3 else 6), ("Flutes", flutes),
             ("Ridge", min(RIDGE_SHARE * 0.5 * strand, RIDGE_MAX_M) if flutes else 0.0),
-            ("Profile", max(24, 4 * flutes)), ("Cut", cut.enabled())):
+            ("Profile", max(24, 4 * flutes))):
         nodes.modifier_input(modifier, group, socket, value)
 
 
@@ -1442,12 +1684,11 @@ def _strands_group():
     lie in rings from the outside in (`strand_rings`: Count strands of radius Strand in a
     bundle of Radius), each strand STRAND_FILL of its room. They are one tile repeated: a piece
     Tile long, each strand a tube along a helix turning once each Lay (Steps points along it,
-    Sides round it), laid end to end along z from Solid to Strip (Cut: to the end), each
+    Sides round it), laid end to end along z from Solid to Strip, each
     turned on as far as the helix has by then, the last shortened to end with the span; their
     ends welded (TILE_WELD_M) into one closed tube a strand, capped at the span's ends, then
     bent onto the line (z: how far along it; x: where its normal points), so a bend stays
-    smooth. Only the outer ring without Cut, round a plain core (CORE_SIDES) from Solid to the
-    end. From the tip to Solid: one round conductor (Profile points round), Flutes shallow
+    smooth. Only the outer ring, round a plain core (CORE_SIDES) from Solid to the end. From the tip to Solid: one round conductor (Profile points round), Flutes shallow
     grooves Ridge deep where its outer strands meet, turning with them, in Tin."""
     group = bpy.data.node_groups.get(STRANDS_GROUP)
     if group is not None:
@@ -1456,8 +1697,7 @@ def _strands_group():
     for socket, kind in (("Geometry", "Geometry"), ("Material", "Material"), ("Tin", "Material"),
                          ("Radius", "Float"), ("Strand", "Float"), ("Count", "Int"), ("Lay", "Float"),
                          ("Solid", "Float"), ("Strip", "Float"), ("Tile", "Float"), ("Steps", "Int"),
-                         ("Sides", "Int"), ("Flutes", "Int"), ("Ridge", "Float"), ("Profile", "Int"),
-                         ("Cut", "Bool")):
+                         ("Sides", "Int"), ("Flutes", "Int"), ("Ridge", "Float"), ("Profile", "Int")):
         group.interface.new_socket(name=socket, in_out="INPUT", socket_type=f"NodeSocket{kind}")
     group.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
     tree, links = group.nodes, group.links
@@ -1534,8 +1774,7 @@ def _strands_group():
     rest = new("GeometryNodeTrimCurve", {"Curve": line, 4: get["Solid"], 5: total}, mode="LENGTH").outputs["Curve"]
     core = new("GeometryNodeCurvePrimitiveCircle", {"Resolution": CORE_SIDES, "Radius": op(
         "MAXIMUM", op("SUBTRACT", get["Radius"], get["Strand"]), op("MULTIPLY", get["Radius"], 0.5))}, mode="RADIUS")
-    shown = op("MULTIPLY", op("SUBTRACT", 1.0, get["Cut"]),
-               op("GREATER_THAN", op("SUBTRACT", total, get["Solid"]), 1e-7))
+    shown = op("GREATER_THAN", op("SUBTRACT", total, get["Solid"]), 1e-7)
     core = either(shown, swept(rest, core.outputs["Curve"], 1.0, get["Material"]))
 
     # The strands' section: rings from the outside in (as `strand_rings`), each as full as it can be
@@ -1553,7 +1792,7 @@ def _strands_group():
                              (RING, index)):
         stored = new("GeometryNodeStoreNamedAttribute", {"Geometry": stored, "Name": attribute, "Value": value},
                      data_type="FLOAT", domain="POINT").outputs["Geometry"]
-    drawn = op("MAXIMUM", op("LESS_THAN", index, 0.5), get["Cut"])  # the outer ring; every ring with the cut
+    drawn = op("LESS_THAN", index, 0.5)  # the outer ring
     strands = new("GeometryNodeDuplicateElements", {"Geometry": stored, "Selection": drawn, "Amount": named(HELD)},
                   domain="POINT")
     angle = op("MULTIPLY_ADD", op("DIVIDE", strands.outputs["Duplicate Index"], named(HELD)), 2.0 * math.pi,
@@ -1588,7 +1827,7 @@ def _strands_group():
 
     # Laid every Tile along z from Solid on, turned on with the helix, the last shortened to end with the
     # span; their joints welded, then the whole bent onto the line (x where its normal points)
-    end = either(get["Cut"], total, get["Strip"], kind="FLOAT")
+    end = get["Strip"]
     span = op("SUBTRACT", end, get["Solid"])
     count = op("MULTIPLY", op("CEIL", op("DIVIDE", span, get["Tile"])), op("GREATER_THAN", span, 1e-7))
     at = op("MULTIPLY_ADD", index, get["Tile"], get["Solid"])
@@ -1622,34 +1861,3 @@ def _strands_group():
         links.new(part, joined.inputs["Geometry"])
     links.new(joined.outputs["Geometry"], sink.inputs["Geometry"])
     return group
-
-
-_cut_seen = {}  # scene name -> whether the cut was on when the stranded conductors last took it
-
-
-@bpy.app.handlers.persistent
-def _on_depsgraph(scene, _depsgraph):
-    """The cut plane switched on or off (cut.enabled): each stranded conductor draws every
-    strand, inside the jacket too, only while it is on (its modifier's Cut)."""
-    on = cut.enabled(scene)
-    if _cut_seen.get(scene.name) == on:
-        return
-    _cut_seen[scene.name] = on
-    for obj in scene.objects:
-        modifier = obj.modifiers.get(STRANDS_MODIFIER) if obj.type == "MESH" else None
-        if modifier is not None and modifier.node_group is not None:
-            socket = next((item for item in modifier.node_group.interface.items_tree
-                           if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name == "Cut"), None)
-            if socket is not None and bool(nodes.modifier_value(modifier, socket.identifier, False)) != on:
-                nodes.set_modifier_value(modifier, socket.identifier, on)
-
-
-def install():
-    if _on_depsgraph not in bpy.app.handlers.depsgraph_update_post:
-        bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
-
-
-def uninstall():
-    if _on_depsgraph in bpy.app.handlers.depsgraph_update_post:
-        bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph)
-    _cut_seen.clear()

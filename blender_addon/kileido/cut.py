@@ -191,10 +191,11 @@ def inside_as_section(material, srgb, hidden=None):
 
 def materials():
     """Every material the cut applies to: all the board's (highlights too) and model parts,
-    not the section itself (it sits just on the removed side)."""
+    not the section itself (it sits just on the removed side), nor wires' (wires.py: the cut
+    leaves a wire whole, it has no section)."""
     found = {material for material in focus.shown_materials() if material.name != FACE}
     found |= {material for key, material in board.materials.items() if key.startswith("highlight")}
-    return found
+    return found - {material for key, material in board.materials.items() if key.startswith("wire:")}
 
 
 def _usable(material):
@@ -402,6 +403,8 @@ def push(scene=None):
                 group.nodes[name].inputs[axis].default_value = value
     place_light(scene)
     rebuild(scene)
+    from . import wires  # wires makes its materials with this module's stages
+    wires.follow_cut(scene)  # wires have no section: those wholly on the removed side hidden
 
 
 # --- The section face -----------------------------------------------------------------------
