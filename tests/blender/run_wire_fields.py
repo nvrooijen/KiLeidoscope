@@ -132,15 +132,13 @@ def main():
     found = pieces()
     one = wires.setting(*ids("J1"))
     assert (one.gauge, one.colour, one.length_mm) == ("FOOTPRINT", "NET", 30.0), (one.gauge, one.colour, one.length_mm)
-    count, strand = wires.STRANDING["UL1007"][18]
-    assert math.isclose(across(found[("J1", "1", "conductor")]), strand * 1e-3 * wires.bundle_size(count), rel_tol=0.02)
+    assert math.isclose(across(found[("J1", "1", "conductor")]), wires.awg_diameter(18), rel_tol=0.02)
     assert found[("J1", "1", "jacket")].data.materials[0] == state.board.materials["wire:jacket:blue"]
     assert math.isclose(through_length(found[("J1", "1", "conductor")]), 60e-3, rel_tol=0.005)
     assert all(np.array_equal(coordinates(found[key]), plain[key][1]) for key in plain if key[0] != "J1"), \
         "the other footprints' wires as they were"
     one.gauge, one.colour = "AWG30", "GREEN"  # set in Blender: the field still wins
-    assert math.isclose(across(pieces()[("J1", "1", "conductor")]), strand * 1e-3 * wires.bundle_size(count),
-                        rel_tol=0.02)
+    assert math.isclose(across(pieces()[("J1", "1", "conductor")]), wires.awg_diameter(18), rel_tol=0.02)
     log = drawn()
     assert ("label", "18 AWG · 0.82 mm²", "LOCKED") in log and ("label", "Blue", "LOCKED") in log, log
     assert any(entry[0] == "label" and entry[1].startswith("Set by KiCad's field") for entry in log)
@@ -181,9 +179,7 @@ def main():
     apply.load_frames(frames(data))
     found = pieces()
     assert {key[:2] for key in found} == {key[:2] for key in plain} and not wires.field_notes()
-    assert math.isclose(across(found[("J1", "1", "conductor")]),
-                        wires.STRANDING["UL1007"][30][1] * 1e-3 * wires.bundle_size(wires.STRANDING["UL1007"][30][0]),
-                        rel_tol=0.02)
+    assert math.isclose(across(found[("J1", "1", "conductor")]), wires.awg_diameter(30), rel_tol=0.02)
     assert found[("J1", "1", "jacket")].data.materials[0] == state.board.materials["wire:jacket:green"]
     print("KLS_WIRE_FIELDS_OK")
     kileido.unregister()

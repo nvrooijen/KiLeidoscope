@@ -343,12 +343,18 @@ def dnp_excluded(footprint):
     return footprint.get("kls_dnp") == 1 and not getattr(bpy.context.scene, "kileido_show_dnp", True)
 
 
+def wired_dnp(footprint):
+    """A DNP part whose pads carry wires of their own (wires.py: clicked, or a KiCad field's):
+    the wires take its place, so its model is not drawn, whatever DNP components shows."""
+    return footprint.get("kls_dnp") == 1 and footprint.get("kls_wired_dnp") == 1
+
+
 def placeholder_visible(footprint, footprint_id):
     """A footprint's missing-model box shows while it has a model file KiCad would show,
     none of its models are bound, it is not an excluded DNP part and has no wires (wires.py:
-    KiCad's wire footprints name a model it does not ship)."""
+    KiCad's wire footprints name a model it does not ship; a DNP part's pads, wired)."""
     if (footprint is None or footprint.get("kls_active") != 1 or dnp_excluded(footprint)
-            or footprint.get("kls_wired") == 1):
+            or footprint.get("kls_wired") == 1 or wired_dnp(footprint)):
         return False
     flags = list(footprint.get("kls_model_visible", ()))
     return (bool(footprint.get("kls_model_paths")) and (not flags or any(flags)) and
@@ -362,7 +368,7 @@ def model_is_visible(footprint, model_obj):
     slot of the footprint. KiCad's GLB export omits models hidden at save time
     (measured), so the GLB roots map onto the slots that were visible then.
     """
-    if footprint is None or footprint.get("kls_active") != 1 or dnp_excluded(footprint):
+    if footprint is None or footprint.get("kls_active") != 1 or dnp_excluded(footprint) or wired_dnp(footprint):
         return False
     if model_obj.get("kls_role") == "field" and not getattr(bpy.context.scene, "kileido_show_fields", False):
         return False  # a library part's field lines: only with Field lines

@@ -179,6 +179,7 @@ def check_closed(shape, label):
 
 def main():
     assert bpy.app.background
+    wires.STRANDS = True  # (greyed out in the add-on for now: the strands' code checked as it stands)
     kileido.register()
     scene = bpy.context.scene
     scene.kileido_show_solder = True
@@ -189,9 +190,13 @@ def main():
     found = conductors()
     assert len(found) == 6, sorted(found)
 
-    # Stranded and tinned by default: the footprint's 0.5 mm² wire takes 20 AWG's 7 PVC strands,
+    # Stranded (set here: Solid is the default while Stranded is greyed out) and tinned: the
+    # footprint's 0.5 mm² wire takes 20 AWG's 7 PVC strands,
     # as fine as fill its 0.9 mm; tinned, the stripped end is solid to the jacket, a core inside it
-    assert all(item.conductor == "STRANDED" and item.finish == "TINNED" for _, item in wires.listing())
+    assert all(item.conductor == "SOLID" and item.finish == "TINNED" for _, item in wires.listing())  # defaults
+    for _, item in wires.listing():
+        item.conductor = "STRANDED"
+    found = conductors()
     assert wires.footprint_gauge(found[("J1", "1")].parent, 0.9e-3) == 20
     assert wires.footprint_gauge(found[("J5", "1")].parent, 0.65e-3) == 24
     for key, obj in found.items():

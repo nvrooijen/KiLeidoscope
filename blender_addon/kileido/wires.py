@@ -47,9 +47,9 @@ import numpy as np
 from bpy.props import FloatProperty, StringProperty
 from mathutils import Matrix, Vector
 
-from . import components, cut, focus, materials, models, nodes, solder
+from . import components, cut, focus, materials, models, nodes, shading, solder, wire_libraries
 from .objects import link_owned, lookup, owned_name, set_visible
-from .state import board, each_loaded
+from .state import board, boards, each_loaded
 
 SOLDER_WIRE = re.compile(r"^SolderWire-(?P<area>[\d.]+)sqmm_1x\d+(?:_P[\d.]+mm)?_D(?P<d>[\d.]+)mm"
                          r"_OD(?P<od>[\d.]+)mm(?P<relief>_Relief2x|_Relief)?$")
@@ -68,9 +68,11 @@ FLAT_TIP = 0.1  # a flat wire's tip this much of the pad's length short of its f
 RAMP_M = 1.5e-3  # past the pad, a flat wire rises from the pad to lie on the board in its jacket
 RAMP_STEPS = 8
 WIRED = "kls_wired"  # on a footprint's frame while it has wires: no missing-model box (models.placeholder_visible)
+WIRED_DNP = "kls_wired_dnp"  # on a DNP footprint's frame while its pads have wires of their own: its model
+                             # not drawn, the wires take its place (models.wired_dnp)
 CONDUCTOR, JACKET = "conductor", "jacket"
 JACKET_ROLE = "jacket"  # a role the solder reads as body, never as metal (solder._metal_tree)
-VERSION = 4  # of the geometry below: a change builds every wire again
+VERSION = 5  # of the geometry below: a change builds every wire again (5: a look's UV map and colour)
 JACKET_GAP_M = 10e-6  # between the conductor and the jacket's inside: no faces shared, no flicker
 
 STRIP_GAP_M = 1.0e-3  # bare conductor between the pad and the jacket
@@ -211,6 +213,60 @@ def twist_with(item, wanted):
     _length_changed(item, None)
 
 
+# A wire's looks from wire libraries (wire_libraries.py): Look for its jacket, Conductor look for
+# its conductor; "" (PLAIN) draws it as KiLeidoscope does. Kept by key ("library|look"), so a look
+# whose library is gone comes back with it
+PLAIN = "PLAIN"
+_look_kept = {}  # every look item ever listed, kept: Blender holds on to their strings past the call
+LOOK_KEYS = {"jacket": "look_key", "conductor": "conductor_look_key"}
+
+
+def _look_entries(kind):
+    """A Look list: Plain, then every library's looks for `kind`, numbered in turn."""
+    entries = [(PLAIN, "Plain", "As KiLeidoscope draws it: its colour, or its finish", 0)]
+    for key, name, library in wire_libraries.looks(kind):
+        entries.append((key, f"{name} · {library}", f"{name}, from {library}", len(entries)))
+    return entries
+
+
+def _look_property(kind):
+    """The items, get and set of a Look list for `kind`, kept in its key property."""
+    attribute = LOOK_KEYS[kind]
+
+    def items(_item, _context):
+        return [_look_kept.setdefault(entry, entry) for entry in _look_entries(kind)]
+
+    def get(item):
+        held = getattr(item, attribute) or PLAIN
+        return next((entry[3] for entry in _look_entries(kind) if entry[0] == held), 0)
+
+    def put(item, value):
+        key = next((entry[0] for entry in _look_entries(kind) if entry[3] == value), PLAIN)
+        setattr(item, attribute, "" if key == PLAIN else key)
+        _length_changed(item, None)
+
+    return {"items": items, "get": get, "set": put}
+
+
+def look_note(item):
+    """Why a wire's look is not drawn (its library gone), for the Wires column; else None."""
+    for kind, attribute in LOOK_KEYS.items():
+        key = getattr(item, attribute)
+        if key and wire_libraries.material(key) is None:
+            name = key.partition(wire_libraries.SEPARATOR)[2]
+            return f"{kind.capitalize()} look \u201c{name}\u201d is not installed: drawn plain"
+    return None
+
+
+def look_rows(item):
+    """The Wires column's Look rows: Look, and Conductor look while a library offers one or
+    the wire has one."""
+    rows = [("look", "Look")]
+    if item.conductor_look_key or wire_libraries.looks("conductor"):
+        rows.append(("conductor_look", "Conductor look"))
+    return tuple(rows)
+
+
 # A wire's own settings (KILEIDO_PG_wire); each default keeps the wire as the footprint and its net give it
 AWG_GAUGES = tuple(range(30, 9, -2))  # the Gauge list after Footprint: 30 AWG to 10 AWG
 # The jacket's wall round an AWG conductor (m): its outside is the conductor's diameter and twice this
@@ -252,6 +308,8 @@ STRANDS_GROUP = "KLS_WireStrands_v3"  # the Geometry Nodes group drawing a stran
 STRANDS_MODIFIER = "KLS wire strands"
 AXIS, AXIS_START = "kls_axis", "kls_axis_start"  # on a stranded conductor's mesh: each ring's middle, its first point
 AXIS_CUTS = "kls_axis_cuts"  # and the points added between it and the next ring's (a wicked part's ridges)
+STRANDS = False  # Conductor: Stranded greyed out for now (the user, 2026-11-27: the strands need rethinking):
+                 # every conductor drawn solid; the strands' code kept, and tested with this on
 CONDUCTOR_ITEMS = (("STRANDED", "Stranded", "Strands twisted together, as many as the gauge typically has"),
                    ("SOLID", "Solid", "One solid conductor of the gauge's size"))
 
@@ -299,7 +357,7 @@ class KILEIDO_PG_wire(bpy.types.PropertyGroup):
         name="Finish", items=FINISH_ITEMS, default="TINNED", description="The conductor's surface",
         update=_length_changed)
     conductor: bpy.props.EnumProperty(
-        name="Conductor", items=CONDUCTOR_ITEMS, default="STRANDED",
+        name="Conductor", items=CONDUCTOR_ITEMS, default="SOLID",
         description="Strands twisted together (an AWG gauge's typical count for its insulation, their bundle a "
                     "little wider than its solid conductor), or one solid conductor", update=_length_changed)
     colour: bpy.props.EnumProperty(
@@ -308,6 +366,15 @@ class KILEIDO_PG_wire(bpy.types.PropertyGroup):
     custom_colour: bpy.props.FloatVectorProperty(
         name="Custom colour", subtype="COLOR_GAMMA", size=3, min=0.0, max=1.0, default=COLOURS["white"],
         description="The jacket's colour when Colour is Custom", update=_length_changed)
+    look_key: StringProperty()  # Look's choice: "" (Plain), or "library key|look name"
+    look: bpy.props.EnumProperty(
+        name="Look", description="The jacket's look: Plain, or one from a wire library (My wires, or an "
+                                 "add-on's). A look takes the wire's colour where its material reads it",
+        **_look_property("jacket"))
+    conductor_look_key: StringProperty()  # Conductor look's choice, as look_key
+    conductor_look: bpy.props.EnumProperty(
+        name="Conductor look", description="The conductor's look: Plain (its finish), or one from a wire library",
+        **_look_property("conductor"))
     direction: FloatProperty(
         name="Direction", subtype="ANGLE", default=0.0, min=-math.pi, max=math.pi,
         description="Which way the wire runs, turned from the way KiCad's footprint gives it (0°), counter-"
@@ -650,7 +717,62 @@ class KILEIDO_OT_wire_remove(bpy.types.Operator):
         return {"FINISHED"}
 
 
-CLASSES = (KILEIDO_PG_wire, KILEIDO_OT_wire_add, KILEIDO_OT_wire_remove)
+def save_look(footprint_id, pad_id, material, name, kind="jacket"):
+    """Save `material` to My wires as look `name` for a wire's `kind` (wire_libraries.save_look),
+    then give this wire (its settings by `footprint_id`, `pad_id`) that look, as saving a part
+    to My parts does: what was saved is what it shows. Returns the file."""
+    file = wire_libraries.save_look(material, name, kind)
+    item = setting(footprint_id, pad_id)
+    if item is not None:
+        item[LOOK_KEYS[kind]] = wire_libraries.SEPARATOR.join((wire_libraries.MY_KEY, name))  # (no update)
+        _length_changed(item, None)
+    return file
+
+
+class KILEIDO_OT_wire_save_look(bpy.types.Operator):
+    bl_idname = "kileido.wire_save_look"
+    bl_label = "Save look to My wires"
+    bl_description = ("Save a material, as it is now, to My wires as a wire look (this wire's jacket material, or "
+                      "any other): every wire can then take it in its Look list, and this wire takes it now")
+    bl_options = {"REGISTER"}
+
+    footprint_id: StringProperty()
+    pad_id: StringProperty()
+    material: StringProperty(name="Material", description="The material to save as the look")
+    name: StringProperty(name="Name", description="The look's name in the Look lists")
+    kind: bpy.props.EnumProperty(name="For", items=(("jacket", "Jacket", "A look for a wire's jacket"),
+                                                    ("conductor", "Conductor", "A look for a wire's conductor")))
+
+    def invoke(self, context, event):
+        jacket = components.find(components.WIRE, self.footprint_id, self.pad_id, JACKET)
+        if not self.material and jacket is not None and len(jacket.data.materials):
+            self.material = jacket.data.materials[0].name  # this wire's: a start, any material will do
+        if not self.name:
+            own = self.material.startswith("KLS ") or not self.material  # KiLeidoscope's own: a name of yours
+            self.name = "My jacket" if own else self.material
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop_search(self, "material", bpy.data, "materials")
+        layout.prop(self, "name")
+        layout.prop(self, "kind")
+
+    def execute(self, context):
+        material = bpy.data.materials.get(self.material)
+        if material is None or not self.name.strip():
+            self.report({"WARNING"}, "KiLeidoscope: pick a material and give the look a name")
+            return {"CANCELLED"}
+        try:
+            file = save_look(self.footprint_id, self.pad_id, material, self.name.strip(), self.kind)
+        except OSError as error:
+            self.report({"ERROR"}, f"KiLeidoscope: the look could not be saved: {error}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"KiLeidoscope: look saved to {file}")
+        return {"FINISHED"}
+
+
+CLASSES = (KILEIDO_PG_wire, KILEIDO_OT_wire_add, KILEIDO_OT_wire_remove, KILEIDO_OT_wire_save_look)
 
 
 def wire_spec(frame):
@@ -745,6 +867,7 @@ def refresh():
                 and (item.footprint_id, item.pad_id) not in fielded):
             work.append((frame, [item.pad_id]))
     wired = set()  # wire footprints with a wire: no missing-model box (a clicked pad's footprint keeps its own)
+    own = set()  # other footprints with wires of their own (clicked, a field's): a DNP one's model not drawn
     fits = _fits.setdefault(_board_key(), {})
     fits.clear()
     for frame, pad_ids in work:
@@ -790,9 +913,20 @@ def refresh():
             wanted.update(((frame["kls_id"], pad_id, CONDUCTOR), (frame["kls_id"], pad_id, JACKET)))
             if through or flat:
                 wired.add(frame["kls_id"])
+            else:
+                own.add(frame["kls_id"])
     for frame in frames:
-        if (frame["kls_id"] in wired) != (frame.get(WIRED) == 1):
+        changed_box = (frame["kls_id"] in wired) != (frame.get(WIRED) == 1)
+        changed_dnp = (frame["kls_id"] in own) != (frame.get(WIRED_DNP) == 1)
+        if changed_box:
             frame[WIRED] = int(frame["kls_id"] in wired)
+        if changed_dnp:  # a DNP part's model: not drawn while its pads have wires (models.wired_dnp)
+            frame[WIRED_DNP] = int(frame["kls_id"] in own)
+            for name in board.model_objects_by_fp.get(frame["kls_id"], ()):
+                model = board.collection.all_objects.get(name)
+                if model is not None:
+                    set_visible(model, models.model_is_visible(frame, model))
+        if changed_box or changed_dnp:
             box = components.find(components.PLACEHOLDER, frame["kls_id"])
             if box is not None:
                 set_visible(box, models.placeholder_visible(frame, frame["kls_id"]))
@@ -808,6 +942,7 @@ def refresh():
                 bpy.data.meshes.remove(mesh)
             changed = True
     _follow_cut_here(cut.plane_state())  # a wire on the cut plane's removed side hidden
+    _drop_unused_looks()
     if changed:
         solder.invalidate()
 
@@ -928,7 +1063,8 @@ def _choices(frame, pad_id, net, sequence, size, route, fixed=None):
     round it (its insulation's wall, WALLS_M). A KiCad field's settings (`fixed`:
     `parse_field`'s) win over the wire's own. {"diameter",
     "outside", "colour" (a COLOURS name, or "#rrggbb" for a custom one), "length" (m),
-    "finish" ("tinned" or "bare"), "direction" (radians; only when turned: a wire on the
+    "finish" ("tinned" or "bare"), "jacket_look", "conductor_look" (a wire library's look's
+    material, by its name in this file: only with one), "direction" (radians; only when turned: a wire on the
     footprint's way keeps its key), "sequenced" (1 when its net's colour is one of SEQUENCE:
     a colour of its own leaves the other wires' colours as they were)}."""
     from_net = default_colour(net, sequence)
@@ -944,7 +1080,7 @@ def _choices(frame, pad_id, net, sequence, size, route, fixed=None):
         if item.gauge != "FOOTPRINT":
             gauge = int(item.gauge[3:])
             diameter = awg_diameter(gauge)
-            if item.conductor == "STRANDED":  # its strands' bundle, a little wider than the solid conductor
+            if STRANDS and item.conductor == "STRANDED":  # its strands' bundle, a little wider than a solid one
                 count, strand = STRANDING[item.insulation][gauge]
                 diameter = strand * 1e-3 * bundle_size(count)
             outside = diameter + 2.0 * WALLS_M[item.insulation]
@@ -954,7 +1090,13 @@ def _choices(frame, pad_id, net, sequence, size, route, fixed=None):
             colour = item.colour.lower()
         finish = item.finish.lower()
     direction = round(item.direction, 6) if item is not None else 0.0
-    return {"diameter": round(diameter, 9), "outside": round(outside, 9), "colour": colour,
+    looks = {}  # a look's material, by its name in this file (read again: a new name, the wire built again)
+    for kind, attribute in LOOK_KEYS.items():
+        found = wire_libraries.material(getattr(item, attribute)) if item is not None and getattr(item, attribute) \
+            else None
+        if found is not None:
+            looks[f"{kind}_look"] = found.name
+    return {**looks, "diameter": round(diameter, 9), "outside": round(outside, 9), "colour": colour,
             "length": round(length, 9), "finish": finish, "sequenced": int(from_net not in ("red", "black")),
             **({"direction": direction} if direction else {}), **_conductor_choice(frame, item, diameter)}
 
@@ -1000,16 +1142,19 @@ def _wire(frame, pad_id, number, inputs):
     _, shape, choice = inputs
     diameter, outside, colour, finish = (choice[key] for key in ("diameter", "outside", "colour", "finish"))
     points, tangents, strip = _centre_line(shape, choice)
-    meshes = {CONDUCTOR: (_tube(points, tangents, diameter / 2), _material_conductor(finish)),
+    meshes = {CONDUCTOR: (_tube(points, tangents, diameter / 2),
+                          _look_material(choice.get("conductor_look")) or _material_conductor(finish), points),
               JACKET: (_tube(points[strip:], tangents[strip:], outside / 2, diameter / 2 + JACKET_GAP_M),
-                       _material_jacket(colour))}
+                       _look_material(choice.get("jacket_look")) or _material_jacket(colour), points[strip:])}
+    tint = (*shading.srgb_to_linear(_jacket_srgb(colour)), 1.0)  # what a look reads (wire_libraries.COLOUR_ATTRIBUTE)
     for obj, piece in zip(pieces, (CONDUCTOR, JACKET)):
-        (vertices, faces, smooth), material = meshes[piece]
+        (vertices, faces, smooth), material, line = meshes[piece]
         name = components.wire_name(reference, number, piece)
         mesh = bpy.data.meshes.new(name)
         mesh.from_pydata(vertices.tolist(), [], faces)
         mesh.polygons.foreach_set("use_smooth", smooth)
         mesh.materials.append(material)
+        _uv_map(mesh, line)
         mesh.update()
         if obj is None:
             obj = bpy.data.objects.new(name, mesh)
@@ -1022,6 +1167,7 @@ def _wire(frame, pad_id, number, inputs):
             if old is not None and old.users == 0:
                 bpy.data.meshes.remove(old)
         obj[KEY] = key
+        obj[wire_libraries.COLOUR_ATTRIBUTE] = tint
         obj[FLAT] = int(shape[0] == "flat")  # its pad takes a hand-soldered joint (solder._build_hand)
         obj["kls_side"] = frame.get("kls_side", "top")
         obj["kls_role"] = solder.CONTACTS if piece == CONDUCTOR else JACKET_ROLE
@@ -1029,10 +1175,34 @@ def _wire(frame, pad_id, number, inputs):
             _strands(obj, choice, material, shape[0], strip)
         components.attach(obj, frame, Matrix.Identity(4))
         components.rename(obj, name)
+        focus.wire_focus(obj)  # never cut; its jacket see-through with Transparent cases
         set_visible(obj, True)
         obj[CUT_AWAY] = 0  # (`refresh` hides it again where the cut plane leaves it)
         board.touched.add(obj.name)
     return True
+
+
+def _uv_map(mesh, line):
+    """A tube's (`_tube`'s) UV map wire_libraries.UV_MAP: U round it (0 to 1, from each ring's
+    first point), V along it in metres from its first ring (`line`: its rings' centres)."""
+    line = np.asarray(line, dtype=float)
+    along = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))))
+    loops = np.empty(len(mesh.loops), np.int64)
+    mesh.loops.foreach_get("vertex_index", loops)
+    rings = len(along) * SIDES  # the outer wall's points, then a hollow tube's inner wall's
+    u = (loops % SIDES) / SIDES
+    v = along[(loops % rings) // SIDES]
+    starts = np.empty(len(mesh.polygons), np.int64)
+    totals = np.empty(len(mesh.polygons), np.int64)
+    mesh.polygons.foreach_get("loop_start", starts)
+    mesh.polygons.foreach_get("loop_total", totals)
+    quads = starts[totals == 4][:, None] + np.arange(4)
+    round_ = u[quads]
+    seam = (round_.max(axis=1) > 0.5)[:, None] & (round_ == 0.0)  # a quad across the seam: its first points at 1
+    round_[seam] = 1.0
+    u[quads] = round_
+    layer = mesh.uv_layers.new(name=wire_libraries.UV_MAP)
+    layer.data.foreach_set("uv", np.column_stack((u, v)).astype(np.float32).ravel())
 
 
 def _ramp(near, diameter, outside):
@@ -1454,7 +1624,7 @@ def repaint():
     """The colour mode changed (materials.set_color_mode): each wire material lit (Realistic)
     or flat, as the board's own."""
     for key, material in board.materials.items():
-        if key.startswith("wire:"):
+        if key.startswith("wire:") and not key.startswith(LOOK_PREFIX):  # a look: as its library made it
             _surface(key, material)
 
 
@@ -1472,15 +1642,40 @@ def _surface(key, material):
 
 def _material(key, name, colour):
     """A wire material of this board (board.materials, so X-ray takes it; the cut plane
-    leaves it out: cut.materials), made once and painted for the colour mode now."""
+    leaves it out: cut.materials), on the steady stage (focus.make_steady), made once and
+    painted for the colour mode now."""
     material = board.materials.get(key)
     if material is None:
         material = materials.make(name, colour)
         board.materials[key] = material
-        focus.add_to(material)
     cut.remove_from(material)  # (a wire material from before took the cut's stage)
+    focus.make_steady(material)  # X-ray, and Transparent cases for a jacket; never the cut (focus.WHOLE)
     materials.paint(material, colour)
     _surface(key, material)
+    return material
+
+
+LOOK_PREFIX = "wire:look:"  # board.materials: a look's material (X-ray takes it, the cut leaves it out)
+
+
+def _drop_unused_looks():
+    """Look materials (wire_libraries.material) no wire on any board uses any more go, with
+    every board's listing of them: a look changed, its library gone, its file read anew."""
+    for material in [material for material in bpy.data.materials
+                     if "kls_wire_look" in material and material.users <= int(material.use_fake_user)]:
+        for state in boards.values():
+            for key in [key for key, held in state.materials.items() if held == material]:
+                del state.materials[key]
+        bpy.data.materials.remove(material)
+
+
+def _look_material(name):
+    """A look's material, by its name in this file (`_choices`), or None: listed with the
+    board's materials, so X-ray fades it and the cut plane leaves it out."""
+    material = bpy.data.materials.get(name) if name else None
+    if material is not None:
+        board.materials[LOOK_PREFIX + material.name] = material
+        cut.remove_from(material)
     return material
 
 
@@ -1529,7 +1724,7 @@ def _conductor_choice(frame, item, diameter):
     None}. An AWG gauge's: its insulation's STRANDING (`diameter`: their bundle); the
     footprint's wire: the PVC stranding of the nearest AWG area (`footprint_gauge`), its
     strands as fine as fill its D (`diameter`). Laid LAY_TIMES_D its diameter."""
-    if item is not None and item.conductor == "SOLID":
+    if not STRANDS or (item is not None and item.conductor == "SOLID"):  # (STRANDS: greyed out for now)
         return {"conductor": "solid", "strands": None}
     if item is not None and item.gauge != "FOOTPRINT":
         count = STRANDING[item.insulation][int(item.gauge[3:])][0]
@@ -1688,8 +1883,9 @@ def _strands_group():
     turned on as far as the helix has by then, the last shortened to end with the span; their
     ends welded (TILE_WELD_M) into one closed tube a strand, capped at the span's ends, then
     bent onto the line (z: how far along it; x: where its normal points), so a bend stays
-    smooth. Only the outer ring, round a plain core (CORE_SIDES) from Solid to the end. From the tip to Solid: one round conductor (Profile points round), Flutes shallow
-    grooves Ridge deep where its outer strands meet, turning with them, in Tin."""
+    smooth. Only the outer ring, round a plain core (CORE_SIDES) from Solid to the end.
+    From the tip to Solid: one round conductor (Profile points round), Flutes shallow grooves
+    Ridge deep where its outer strands meet, turning with them, in Tin."""
     group = bpy.data.node_groups.get(STRANDS_GROUP)
     if group is not None:
         return group

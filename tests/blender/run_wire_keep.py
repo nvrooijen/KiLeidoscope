@@ -184,6 +184,10 @@ def main():
     wires.setting(*ids("J2")).direction = math.radians(-45.0)
     wires.setting(*ids("J4")).gauge = "AWG24"
     assert wires.last_pair(*ids("J6", "1")) is not None
+    # J6 is DNP: with wires in its pads, its header is not drawn (DNP components on or off)
+    assert scene.kileido_show_dnp and frame_of("J6").get(wires.WIRED_DNP) == 1
+    header = [state.board.collection.all_objects[name] for name in state.board.model_objects_by_fp[j6]]
+    assert header and all(obj.hide_get() and obj.hide_render for obj in header)
     before, kept = built(), settings()
     assert len(before) == 18, sorted(before)  # 9 wires: KiCad's wire footprints' 6, 3 added
     joints = solder.last_build("THT")["joints"]
@@ -236,6 +240,11 @@ def main():
     assert {obj.name for key, obj in pieces().items() if key[0] == j6} == {
         f"J7 · wire {number} {piece}" for number in "12" for piece in ("conductor", "jacket")}
     assert [label for label, _ in wires.listing() if label.startswith("J7 ")] == ["J7 pad 1 · +12V", "J7 pad 2 · RTN"]
+    # J6's wires off again: its header drawn again
+    for number in ("1", "2"):
+        wires.remove(*ids("J7", number))
+    assert frame_of("J7").get(wires.WIRED_DNP) == 0
+    assert all(not state.board.collection.all_objects[name].hide_get() for name in state.board.model_objects_by_fp[j6])
     print("KLS_WIRE_KEEP_OK")
     kileido.unregister()
 

@@ -16,6 +16,7 @@ from .objects import OUTLINE, lookup, read_attribute, read_coordinates, read_edg
 from .state import SLOTS, board, boards, using
 
 SKIP_PREFIXES = ("KLS overlay", "KLS footprint highlight")
+WIRE, WIRE_PAD = "kls_wire_fp_id", "kls_wire_pad"  # on a wire's objects (wires.py): its footprint, its pad
 TOLERANCE_M = 5e-6
 STEP_M = 1e-7  # past a hit that is not an item, to the next one
 FAR_M = 1e6  # a ray without an end
@@ -100,6 +101,8 @@ def _item(obj, location):
         return (ids[index] if index is not None and index < len(ids) else None), index is not None
     if obj.get("kls_model_fp_id") is not None:
         return obj["kls_model_fp_id"], True
+    if obj.get(WIRE) is not None:  # a wire: its pad (KiCad selects the pad; Blender, the wire)
+        return obj.get(WIRE_PAD), True
     if obj.get("kls_footprint_placeholder") == 1:
         return obj.get("kls_footprint_id"), True
     if role(obj.name) == OUTLINE:
@@ -167,12 +170,23 @@ def select_part(context, item_id, hit=None, extend=False):
     """Select in Blender too the part KiCad id `item_id` names, on the board in use: its
     footprint Empty and what hangs from it, the clicked object (`hit`) active, so the
     Outliner shows it, Properties its materials, and Frame Selected, Local View and Hide work
-    on it. Without `extend`, Blender's selection is cleared first, as Blender's own click
-    does. Returns the Empty, or None when the item is no part."""
+    on it; a clicked wire (`hit`), its conductor and jacket only. Without `extend`, Blender's
+    selection is cleared first, as Blender's own click does. Returns the Empty, or None when
+    the item is no part (a wire too)."""
     view_layer = context.view_layer
     if not extend:
         for obj in tuple(context.selected_objects):
             obj.select_set(False)
+    if hit is not None and hit.get(WIRE) is not None:  # a wire: its conductor and jacket, the one clicked active
+        chosen = [obj for obj in board.collection.all_objects
+                  if obj.get(WIRE) == hit[WIRE] and obj.get(WIRE_PAD) == hit.get(WIRE_PAD)
+                  and obj.visible_get(view_layer=view_layer)]
+        for obj in chosen:
+            obj.select_set(True)
+        if hit in chosen:
+            view_layer.objects.active = hit
+            _show_in_outliners(context)
+        return None
     frame = footprint_frame(item_id)
     if frame is None:
         return None

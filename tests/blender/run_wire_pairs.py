@@ -180,6 +180,9 @@ class FakeLayout:
         assert name in data.bl_rna.properties, name
         self.log.append(("prop", name, self.active, data))
 
+    def operator(self, idname, **_):  # (each wire's Save look to My wires)
+        return type("Button", (), {})()
+
 
 def drawn(item):
     log = []
@@ -293,11 +296,12 @@ def main():
     assert same(single, vertices(SINGLE))
     assert solder.last_build("THT")["joints"] == 4
 
-    # The Wires column: Direction and Twist with after Colour, Twists per cm after them for a
+    # The Wires column: Look, Direction and Twist with after Colour, Twists per cm after them for a
     # paired wire only, greyed while it does not twist
     rows = drawn(one)
     names = [name for name, _ in rows]
-    assert names.index("twist_with") == names.index("direction") + 1 == names.index("colour") + 2, rows
+    assert names.index("twist_with") == names.index("direction") + 1 == names.index("look") + 2 == \
+        names.index("colour") + 3, rows
     assert ("twist_with", True) in rows and ("twists_per_cm", True) in rows, rows
     one.twist_with = "NONE"
     assert ("twists_per_cm", False) in drawn(two), drawn(two)

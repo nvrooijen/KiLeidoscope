@@ -144,7 +144,7 @@ def main():
     wires.note_click(frame_of("TP1")["kls_id"])
     assert wires.clicked() is None
     wires.note_click(pad_id("TP1"))
-    offered = [entry for entry in drawn() if entry[0] == "operator"]
+    offered = [entry for entry in drawn() if entry[0] == "operator" and entry[1] != "kileido.wire_save_look"]
     assert [(entry[1], entry[2]) for entry in offered] == [("kileido.wire_add", "Add a wire")], offered
     assert (offered[0][3].footprint_id, offered[0][3].pad_id) == ids("TP1")
     assert wires.add(*ids("TP2")) is None and wires.add(*ids("J1")) is None  # never one it does not offer

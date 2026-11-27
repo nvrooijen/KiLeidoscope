@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, components, cut, models, solder, state, wires  # noqa: E402
+from kileido import apply, components, cut, focus, models, pick, solder, state, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -74,6 +74,28 @@ def length_along(obj):
     centres = co.reshape(-1, wires.SIDES, 3).mean(axis=1)
     steps = np.linalg.norm(np.diff(centres, axis=0), axis=1)
     return float(steps.sum() - (centres[1, 2] - centres[0, 2]) + centres[1, 2])  # less the part below the face
+
+
+class FakeLayout:
+    """Enough of bpy.types.UILayout to run the Wires column's draw headless: it logs properties."""
+
+    def __init__(self, log):
+        self.log = log
+        self.active = self.alert = True
+
+    def _child(self, **_):
+        return FakeLayout(self.log)
+
+    box = column = row = split = _child
+
+    def label(self, **_):
+        pass
+
+    def prop(self, data, name, **_):
+        self.log.append(("prop", name))
+
+    def operator(self, idname, **_):
+        return type("Button", (), {})()
 
 
 def main():
@@ -210,6 +232,35 @@ def main():
     assert solder.last_build("THT")["joints"] == 4
     rows[0][1].length_mm = 2.0  # shorter than its rise and bend: they stay, a short straight ends it
     assert pieces()[("J1", "1", "conductor")].dimensions.y > 6e-3
+
+    # Transparent cases: every jacket fades (its object see-through for the steady stage, its back
+    # faces culled), the conductors stay; a wire is never cut by that stage (FOCUS's WHOLE); off again
+    found = pieces()
+    for obj in found.values():
+        material = obj.data.materials[0]
+        assert material.get(focus.STEADY) and focus.STEADY_NODE in material.node_tree.nodes, material.name
+        assert focus.NODE not in material.node_tree.nodes and tuple(obj[focus.FOCUS]) == (0.0, 0.0, 1.0), obj.name
+    scene.kileido_see_through = True
+    for key, obj in found.items():
+        jacket = key[2] == "jacket"
+        assert tuple(obj[focus.FOCUS]) == (0.0, float(jacket), 1.0), key
+        assert obj.data.materials[0].use_backface_culling == jacket, key
+    log = []
+    kileido._draw_wires(FakeLayout(log), scene)
+    assert ("prop", "kileido_see_through") in log  # the switch, in the Wires tab too
+    scene.kileido_see_through = False
+    assert all(tuple(obj[focus.FOCUS]) == (0.0, 0.0, 1.0) for obj in found.values())
+    assert not any(obj.data.materials[0].use_backface_culling for obj in found.values())
+
+    # A click on a wire stops there: its pad for KiCad, its conductor and jacket selected in Blender
+    jacket, conductor = found[("J1", "1", "jacket")], found[("J1", "1", "conductor")]
+    pad = jacket[wires.PAD]
+    assert pick._item(jacket, jacket.matrix_world.translation) == (pad, True)
+    assert pick._item(conductor, conductor.matrix_world.translation) == (pad, True)
+    assert pick.select_part(bpy.context, pad, jacket) is None
+    assert set(bpy.context.selected_objects) == {jacket, conductor}
+    assert bpy.context.view_layer.objects.active == jacket
+    assert pick.describe(pad) == "pad 1 of J1 (BAT+)"
 
     # A second snapshot keeps the wires and their settings (the sweep empties untouched meshes)
     apply.load_frames(frames(snapshot))
