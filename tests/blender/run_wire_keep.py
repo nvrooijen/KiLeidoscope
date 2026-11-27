@@ -189,7 +189,7 @@ def main():
     header = [state.board.collection.all_objects[name] for name in state.board.model_objects_by_fp[j6]]
     assert header and all(obj.hide_get() and obj.hide_render for obj in header)
     before, kept = built(), settings()
-    assert len(before) == 18, sorted(before)  # 9 wires: KiCad's wire footprints' 6, 3 added
+    assert len(before) == 26, sorted(before)  # 13 wires: KiCad's wire footprints' 10, 3 added
     joints = solder.last_build("THT")["joints"]
 
     # KiCad's models exported and bound again (Reset cache): every wire as it was
@@ -218,7 +218,7 @@ def main():
 
     # J6 moved 3 mm and turned a quarter in KiCad: its wires follow, built as they were; renumbered
     # J7: they take its name; nothing else changes
-    for change in ({"shift": 3_000_000}, {"quarter": True}, {"reference": "J7"}):
+    for change in ({"shift": 3_000_000}, {"quarter": True}, {"reference": "J9"}):
         data = edit(data, j6, **change)
         start = {key: np.array(pieces()[key].matrix_world) for key in before if key[0] == j6}
         apply.load_frames(b"".join(snapshot_frames(snapshot_from_jsonable(data), board_path=str(BOARD_FILE))))
@@ -238,12 +238,12 @@ def main():
         assert settings() == kept and solder.last_build("THT")["joints"] == joints, change
         assert wires.last_pair(j6, ids(frame["kls_reference"], "1")[1]) is not None, change
     assert {obj.name for key, obj in pieces().items() if key[0] == j6} == {
-        f"J7 · wire {number} {piece}" for number in "12" for piece in ("conductor", "jacket")}
-    assert [label for label, _ in wires.listing() if label.startswith("J7 ")] == ["J7 pad 1 · +12V", "J7 pad 2 · RTN"]
+        f"J9 · wire {number} {piece}" for number in "12" for piece in ("conductor", "jacket")}
+    assert [label for label, _ in wires.listing() if label.startswith("J9 ")] == ["J9 pad 1 · +12V", "J9 pad 2 · RTN"]
     # J6's wires off again: its header drawn again
     for number in ("1", "2"):
-        wires.remove(*ids("J7", number))
-    assert frame_of("J7").get(wires.WIRED_DNP) == 0
+        wires.remove(*ids("J9", number))
+    assert frame_of("J9").get(wires.WIRED_DNP) == 0
     assert all(not state.board.collection.all_objects[name].hide_get() for name in state.board.model_objects_by_fp[j6])
     print("KLS_WIRE_KEEP_OK")
     kileido.unregister()

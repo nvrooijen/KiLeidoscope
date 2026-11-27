@@ -684,6 +684,8 @@ def _parts(objects=None):
     for obj in tuple(board.collection.all_objects) if objects is None else objects:
         footprint_id = obj.get("kls_model_fp_id")
         wire = footprint_id is None and obj.get(WIRE_FOOTPRINT) is not None  # a wire (wires.py): no model part
+        if wire and obj.get("kls_wire_piece") in ("end", "cable", "path", "cable path", "along"):  # no pins
+            continue
         if wire:
             footprint_id = obj[WIRE_FOOTPRINT]
         if footprint_id is None or obj.type not in SHAPED:

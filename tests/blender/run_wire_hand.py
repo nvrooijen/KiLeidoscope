@@ -124,7 +124,7 @@ def main():
     snapshot = json.loads(FIXTURE.read_text(encoding="utf-8"))
     apply.load_frames(frames(snapshot))
     before = {key: obj.data for key, obj in pieces().items()}
-    assert len(before) == 12 and joints() == 4, (sorted(before), joints())  # KiCad's wire footprints' only
+    assert len(before) == 20 and joints() == 8, (sorted(before), joints())  # KiCad's wire footprints' only
 
     # Before a click, the column says how to add one; then each clicked pad, and why it can take none
     assert any(entry[0] == "label" and entry[1].startswith("Click an empty plated pad") for entry in drawn())
@@ -159,7 +159,7 @@ def main():
     jacket = coordinates(found[("TP1", "1", "jacket")])
     assert math.isclose(across(found[("TP1", "1", "jacket")]), TP1_WIRE[1], rel_tol=0.02)
     assert np.ptp(jacket[:, 0]) < TP1_WIRE[1] + 1e-6  # in the footprint's YZ plane: along its way
-    assert joints() == 5, joints()
+    assert joints() == 9, joints()
     tp1 = wires.setting(*ids("TP1"))
     assert tp1.added and tp1.direction == 0.0 and tp1.gauge == "FOOTPRINT"
     assert wires.offer(frame_of("TP1"), pad_id("TP1")) == "It has a wire (below)"
@@ -171,13 +171,13 @@ def main():
     # (each wire's settings found again after an add: adding to the collection may move its items)
     assert wires.add(*ids("J6", "1")) and wires.add(*ids("J6", "2"))
     first, second = (lambda: wires.setting(*ids("J6", "1"))), (lambda: wires.setting(*ids("J6", "2")))
-    assert first().direction == second().direction == 0.0 and joints() == 7, joints()
+    assert first().direction == second().direction == 0.0 and joints() == 11, joints()
     first().twist_with = f"{ids('J6', '2')[0]}/{ids('J6', '2')[1]}"
     assert wires.last_pair(*ids("J6", "1")) is None and wires.twist_note(first())
     first().direction = math.radians(90.0)
     assert math.isclose(second().direction, first().direction)
     assert wires.last_pair(*ids("J6", "1")) is not None and wires.last_pair(*ids("J6", "2")) is not None
-    assert joints() == 7
+    assert joints() == 11
 
     # Removed (its X): its wire and settings go, its pair's other wire back to Automatic and single
     buttons = [entry for entry in drawn() if entry[0] == "operator" and entry[1] == "kileido.wire_remove"]
@@ -185,7 +185,7 @@ def main():
         {ids("TP1"), ids("J6", "1"), ids("J6", "2")}
     assert bpy.ops.kileido.wire_remove(footprint_id=ids("J6", "2")[0], pad_id=ids("J6", "2")[1]) == {"FINISHED"}
     assert wires.setting(*ids("J6", "2")) is None and ("J6", "2", "conductor") not in pieces()
-    assert first().twist_partner == "AUTO" and wires.last_pair(*ids("J6", "1")) is None and joints() == 6
+    assert first().twist_partner == "AUTO" and wires.last_pair(*ids("J6", "1")) is None and joints() == 10
 
     # Kept with the board: a second snapshot builds the added wires again, as they were
     kept = {key: (obj[wires.KEY], coordinates(obj)) for key, obj in pieces().items()}
@@ -193,7 +193,7 @@ def main():
     found = pieces()
     assert kept.keys() == found.keys() and all(
         kept[key][0] == found[key][wires.KEY] and np.array_equal(kept[key][1], coordinates(found[key])) for key in kept)
-    assert joints() == 6
+    assert joints() == 10
     assert all(closed(obj) and signed_volume(obj) > 0 for obj in found.values())
     print("KLS_WIRE_HAND_OK")
     kileido.unregister()

@@ -31,11 +31,12 @@ KEEP on their objects, so they stay as they are while its case fades with the re
 opens their part this way, Transparent cases or the cut plane (insides_shown): closed
 in an opaque case they are hidden, viewport and render.
 
-Transparent cases (the Parts tab's switch, and the Wires tab's) fade every library part's
-case and every wire's jacket at once, with nothing selected and the rest of the board as it
-is: SEE_THROUGH on the case and jacket objects, and the steady stage fades by the larger of
-the two. Wires (wires.py) take the steady stage too, never cut by it: a wire has no
-cross-section (FOCUS's third value, WHOLE). How far the cases fade is
+Transparent cases (the Parts tab's switch) fade every library part's case at once, with
+nothing selected and the rest of the board as it is: SEE_THROUGH on the case objects, and the
+steady stage fades by the larger of the two. Wires (wires.py) take the steady stage too,
+never cut by it, a wire having no cross-section (FOCUS's third value, WHOLE); their own
+switch, Transparent jackets (the Wires tab's), fades every wire's jacket (and an end item's
+case) by its own slider (WIRE_SEE_THROUGH_AMOUNT: the stage takes it for a WHOLE object). How far the cases fade is
 the switch's slider, Transparency (1: nothing of the case left), which the stage reads from the
 scene itself (a View Layer attribute): keyframed, it animates in the viewport and in
 renders with no Python running per frame.
@@ -53,8 +54,9 @@ CUT_FACE = "KLS cut face"  # the cut plane's section (cut.py): it fades with the
 GREY = (0.5, 0.5, 0.5, 1.0)  # unlit colour of everything that is not highlighted
 VISIBLE = 0.05  # opacity of everything that is not highlighted (0.15 looked too hazy)
 STEADY = "kls_steady_shader"  # on a material: its shader never changes with a switch (library parts)
-STEADY_GROUP = "KLS_Steady_v6"  # v2: SEE_THROUGH; v3: both read from FOCUS; v4: the slider from the scene;
-# v5: the slider at 1 leaves nothing of the case; v6: FOCUS's third value keeps an object whole in a cut
+STEADY_GROUP = "KLS_Steady_v7"  # v2: SEE_THROUGH; v3: both read from FOCUS; v4: the slider from the scene;
+# v5: the slider at 1 leaves nothing of the case; v6: FOCUS's third value keeps an object whole in a cut;
+# v7: a whole object (a wire) fades by the wires' own slider
 STEADY_NODE = "KLS steady"
 KEEP = "kls_focus_keep"  # on an object: 1 keeps it unfaded (a selected library part's insides)
 SEE_THROUGH = "kls_see_through"  # on an object: 1 fades it whatever X-ray does (library parts' cases)
@@ -63,6 +65,8 @@ FOCUS = "kls_focus"  # on an object: (KEEP, SEE_THROUGH, WHOLE), what the steady
 OPENED = ("insides", "contacts", "cover", "light", "field")  # what of a selected library part stays: all but its case
 WIRE = "kls_wire_fp_id"  # on a wire's objects (wires.py, solder.WIRE_FOOTPRINT): never cut, its jacket see-through
 SEE_THROUGH_AMOUNT = "kileido_see_through_amount"  # the Scene property: how far cases fade
+WIRE_SEE_THROUGH = "kileido_wires_see_through"  # the Scene property: Transparent jackets (the Wires tab)
+WIRE_SEE_THROUGH_AMOUNT = "kileido_wires_see_through_amount"  # the Scene property: how far jackets fade
 OWN_CULLING = "kls_own_backface_culling"  # on a material: its own culling, while Transparent cases culls it
 _active = False
 
@@ -138,7 +142,12 @@ def steady_group():
     keep, flagged, whole = split.outputs["X"], split.outputs["Y"], split.outputs["Z"]
     amount = nodes.new("ShaderNodeAttribute")  # the slider, read from the scene: keyframes animate it
     amount.attribute_type, amount.attribute_name = "VIEW_LAYER", SEE_THROUGH_AMOUNT
-    see = math("MULTIPLY", flagged, amount.outputs["Fac"])
+    jackets = nodes.new("ShaderNodeAttribute")  # a wire's (WHOLE): the wires' own slider
+    jackets.attribute_type, jackets.attribute_name = "VIEW_LAYER", WIRE_SEE_THROUGH_AMOUNT
+    # each slider by its own flag: a case (not WHOLE) by Transparent cases', a wire's by Transparent jackets'
+    case = math("MULTIPLY", amount.outputs["Fac"], math("MULTIPLY", flagged, math("SUBTRACT", 1.0, whole)))
+    jacket = math("MULTIPLY", jackets.outputs["Fac"], math("MULTIPLY", flagged, whole))
+    see = math("MAXIMUM", case, jacket)
     xray = math("MULTIPLY", value("Amount"), math("SUBTRACT", 1.0, keep))
     fade = math("MAXIMUM", xray, see)
     offset = nodes.new("ShaderNodeVectorMath")
@@ -250,16 +259,17 @@ def make_steady(material):
 
 
 def wire_focus(obj, see_through=None):
-    """A wire's object (wires.py) as the steady stage reads it: never cut, its jacket
-    see-through while Transparent cases is on (`see_through`: the switch, else the scene's)."""
+    """A wire's object (wires.py) as the steady stage reads it: never cut, its jacket (an end
+    item's case or cover) see-through while Transparent jackets is on (`see_through`: the
+    switch, else the scene's)."""
     if see_through is None:
-        see_through = bool(getattr(bpy.context.scene, "kileido_see_through", False))
-    see = float(see_through and obj.get("kls_role") == "jacket")
+        see_through = bool(getattr(bpy.context.scene, WIRE_SEE_THROUGH, False))
+    see = float(see_through and obj.get("kls_role") in ("jacket", "case", "cover"))  # (an end item's case too)
     if obj.get(SEE_THROUGH, 0.0) != see or tuple(obj.get(FOCUS, ())) != (0.0, see, 1.0):
         obj[KEEP], obj[SEE_THROUGH] = 0.0, see
         obj[FOCUS] = (0.0, see, 1.0)
         obj.update_tag()
-    if obj.get("kls_role") == "jacket":
+    if obj.get("kls_role") in ("jacket", "case", "cover"):
         for slot in obj.material_slots:
             _cull_back(slot.material, see_through)
 
@@ -321,15 +331,16 @@ def opened(footprint_id):
 
 def _open_selected_parts():
     """A selected footprint's library part: everything but its case stays unfaded. With
-    Transparent cases on, every library part's case and clear cover fade, and every wire's
-    jacket (`wire_focus`)."""
+    Transparent cases on, every library part's case and clear cover fade; with Transparent
+    jackets on, every wire's jacket (`wire_focus`)."""
     if board.collection is None:
         return
     chosen = board.highlight_components.get("footprints", set())
     see_through = bool(getattr(bpy.context.scene, "kileido_see_through", False))
+    jackets = bool(getattr(bpy.context.scene, WIRE_SEE_THROUGH, False))  # wires: their own switch
     for obj in tuple(board.collection.all_objects):
         if obj.get(WIRE) is not None:
-            wire_focus(obj, see_through)
+            wire_focus(obj, jackets)
             continue
         if obj.get("kls_library_part") != 1:
             continue

@@ -123,7 +123,7 @@ def main():
     data = json.loads(FIXTURE.read_text(encoding="utf-8"))
     apply.load_frames(frames(data))
     plain = {key: (obj[wires.KEY], coordinates(obj)) for key, obj in pieces().items()}
-    assert len(plain) == 12 and not wires.field_notes()
+    assert len(plain) == 20 and not wires.field_notes()
 
     # A field on a KiCad wire footprint's pad: J1 pad 1 18 AWG, blue, 60 mm. Its own settings
     # stay as they were (the field wins, it does not write them); the column shows the field's
@@ -156,7 +156,7 @@ def main():
     assert {key[:2] for key in found} - {key[:2] for key in plain} == {("TP1", "1"), ("J6", "2")}, sorted(found)
     assert found[("TP1", "1", "jacket")].data.materials[0] == state.board.materials["wire:jacket:red"]
     assert math.isclose(through_length(found[("J6", "2", "conductor")]), 40e-3, rel_tol=0.005)
-    assert solder.last_build("THT")["joints"] == 6, solder.last_build("THT")
+    assert solder.last_build("THT")["joints"] == 10, solder.last_build("THT")
     assert sorted(wires.field_notes()) == [
         ("J6: “KiLeidoscope Wire 9”", "No pad of that number"),
         ("TP2: “KiLeidoscope Wire 1”", "Only plated through-hole pads take a wire so far")], wires.field_notes()

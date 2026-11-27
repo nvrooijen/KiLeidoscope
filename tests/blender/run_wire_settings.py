@@ -209,13 +209,14 @@ def main():
     # Twist with, and Twists per cm, a pair's, greyed while it does not twist: run_wire_pairs.py)
     # (Conductor greyed out for now, every conductor solid: no setting drawn, wires.STRANDS)
     assert drawn == [("gauge", True), ("insulation", True), ("finish", True), ("colour", True),
-                     ("custom_colour", True), ("look", True), ("direction", True), ("twist_with", True),
-                     ("twists_per_cm", False), ("length_mm", True)], drawn
+                     ("custom_colour", True), ("look", True), ("cable", True), ("direction", True), ("twist_with", True),
+                     ("twists_per_cm", False), ("length_mm", True), ("end", True)], drawn
     assert ("label", "J1 pad 1 · BAT+", True) in log
     drawn = [(entry[1], entry[2]) for entry in log if entry[0] == "prop" and entry[3] == two]
     assert drawn == [("gauge", True), ("insulation", False), ("finish", True), ("colour", True),
-                     ("look", True), ("direction", True), ("twist_with", True), ("twists_per_cm", False),
-                     ("length_mm", True)],         drawn
+                     ("look", True), ("cable", True), ("direction", True), ("twist_with", True),
+                     ("twists_per_cm", False),
+                     ("length_mm", True), ("end", True)],         drawn
 
     # The other wire's own settings leave this one as it is
     others = meshes_except("2")

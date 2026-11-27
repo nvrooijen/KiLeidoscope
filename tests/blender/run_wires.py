@@ -111,12 +111,15 @@ def main():
                  if obj.get("kls_footprint") == 1 and obj.get("kls_reference") == "J1")
     # J1's BAT+ and BAT- pair and twist by default (run_wire_pairs.py): here they run straight
     next(item for label, item in wires.listing() if label.startswith("J1 pad 1")).twist_with = "NONE"
+    for reference in ("J7", "J8"):  # (ETH_A+/- and ETH_B+/-: pairs too)
+        next(item for label, item in wires.listing() if label.startswith(f"{reference} pad 1")).twist_with = "NONE"
 
     # One conductor and one jacket per wire pad (none in a strain-relief hole), hanging from
     # its footprint's frame, never model parts
     found = pieces()
     assert sorted(found) == [(reference, number, piece) for reference, number in
-                             (("J1", "1"), ("J1", "2"), ("J2", "1"), ("J3", "1"), ("J4", "1"), ("J5", "1"))
+                             (("J1", "1"), ("J1", "2"), ("J2", "1"), ("J3", "1"), ("J4", "1"), ("J5", "1"),
+                              ("J7", "1"), ("J7", "2"), ("J8", "1"), ("J8", "2"))
                              for piece in ("conductor", "jacket")], sorted(found)
     assert all(obj.parent.get("kls_footprint") == 1 and obj.get("kls_model_fp_id") is None for obj in found.values())
     assert all(found[("J1", number, piece)].parent == frame for number in "12" for piece in ("conductor", "jacket"))
@@ -189,7 +192,7 @@ def main():
     assert box is None or box.hide_get()
     assert not models.placeholder_visible(frame, frame["kls_id"])
     # Each wire pad's hole holds a joint round the conductor; a strain-relief hole holds none
-    assert solder.last_build("THT")["joints"] == 4, solder.last_build("THT")
+    assert solder.last_build("THT")["joints"] == 8, solder.last_build("THT")
     # In a cut, the joint's faces at and along the pin are see-through (the pin's own section shows)
     tht = next(obj for obj in board.collection.all_objects if obj.get("kls_reflowed_side") == "THT")
     in_pin = np.empty(len(tht.data.polygons), np.float32)
@@ -219,7 +222,8 @@ def main():
     rows = wires.listing()
     assert [(label, item.length_mm) for label, item in rows] == [
         ("J1 pad 1 · BAT+", 30.0), ("J1 pad 2 · BAT-", 30.0), ("J2 pad 1 · VIN", 60.0), ("J3 pad 1 · GND", 85.0),
-        ("J4 pad 1 · VOUT", 20.0), ("J5 pad 1 · 0V", 20.0)], \
+        ("J4 pad 1 · VOUT", 20.0), ("J5 pad 1 · 0V", 20.0), ("J7 pad 1 · ETH_A+", 25.0),
+        ("J7 pad 2 · ETH_A-", 25.0), ("J8 pad 1 · ETH_B+", 25.0), ("J8 pad 2 · ETH_B-", 25.0)], \
         [(label, item.length_mm) for label, item in rows]
     for reference, row in (("J1", 0), ("J3", 3)):  # (a flat wire's length runs from its pad's end)
         assert math.isclose(length_along(found[(reference, "1", "conductor")]), rows[row][1].length_mm * 1e-3,
@@ -229,26 +233,30 @@ def main():
     found = pieces()
     assert math.isclose(length_along(found[("J1", "1", "conductor")]), 55e-3, rel_tol=0.01)
     assert found[("J1", "2", "conductor")].data == other  # the other wire is kept as it was
-    assert solder.last_build("THT")["joints"] == 4
+    assert solder.last_build("THT")["joints"] == 8
     rows[0][1].length_mm = 2.0  # shorter than its rise and bend: they stay, a short straight ends it
     assert pieces()[("J1", "1", "conductor")].dimensions.y > 6e-3
 
-    # Transparent cases: every jacket fades (its object see-through for the steady stage, its back
-    # faces culled), the conductors stay; a wire is never cut by that stage (FOCUS's WHOLE); off again
+    # Transparent jackets (the Wires tab's own switch): every jacket fades (its object see-through for
+    # the steady stage, its back faces culled), the conductors stay; a wire is never cut by that stage
+    # (FOCUS's WHOLE); off again. The Parts tab's Transparent cases leaves the wires alone
     found = pieces()
     for obj in found.values():
         material = obj.data.materials[0]
         assert material.get(focus.STEADY) and focus.STEADY_NODE in material.node_tree.nodes, material.name
         assert focus.NODE not in material.node_tree.nodes and tuple(obj[focus.FOCUS]) == (0.0, 0.0, 1.0), obj.name
-    scene.kileido_see_through = True
+    scene.kileido_see_through = True  # Transparent cases: library parts' only
+    assert all(tuple(obj[focus.FOCUS]) == (0.0, 0.0, 1.0) for obj in found.values())
+    scene.kileido_see_through = False
+    scene.kileido_wires_see_through = True
     for key, obj in found.items():
         jacket = key[2] == "jacket"
         assert tuple(obj[focus.FOCUS]) == (0.0, float(jacket), 1.0), key
         assert obj.data.materials[0].use_backface_culling == jacket, key
     log = []
     kileido._draw_wires(FakeLayout(log), scene)
-    assert ("prop", "kileido_see_through") in log  # the switch, in the Wires tab too
-    scene.kileido_see_through = False
+    assert ("prop", "kileido_wires_see_through") in log and ("prop", "kileido_see_through") not in log
+    scene.kileido_wires_see_through = False
     assert all(tuple(obj[focus.FOCUS]) == (0.0, 0.0, 1.0) for obj in found.values())
     assert not any(obj.data.materials[0].use_backface_culling for obj in found.values())
 
@@ -265,9 +273,9 @@ def main():
     # A second snapshot keeps the wires and their settings (the sweep empties untouched meshes)
     apply.load_frames(frames(snapshot))
     found = pieces()
-    assert len(found) == 12 and all(len(obj.data.vertices) for obj in found.values())
+    assert len(found) == 20 and all(len(obj.data.vertices) for obj in found.values())
     assert math.isclose(wires.listing()[0][1].length_mm, 2.0)
-    assert sum(1 for item in scene.kileido_wires) == 6  # one settings row per wire, not one per load
+    assert sum(1 for item in scene.kileido_wires) == 10  # one settings row per wire, not one per load
 
     # The footprint gone: its wires go with it
     without = dict(snapshot, footprints=[], pads=[])

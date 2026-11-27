@@ -137,7 +137,7 @@ def main():
     assert np.allclose(centres[:3], straight[:3], atol=1e-9)  # through the hole and up to the bend
     assert math.isclose(through_length(found[("J1", "1", "conductor")]), one.length_mm * 1e-3, rel_tol=0.005)
     kept(start, "J1")
-    assert solder.last_build("THT")["joints"] == 4, solder.last_build("THT")
+    assert solder.last_build("THT")["joints"] == 8, solder.last_build("THT")
     one.direction = 0.0
     kept(start)  # back on KiCad's way: the very meshes it had
 
@@ -171,7 +171,7 @@ def main():
     assert math.isclose(along(centres) + wires._ramp_length(*J4_WIRE), flat.length_mm * 1e-3, rel_tol=0.005)
     kept(start, "J2", "J4")
     assert solder.last_build("HAND")["joints"] == 2, solder.last_build("HAND")
-    assert solder.last_build("THT")["joints"] == 4, solder.last_build("THT")
+    assert solder.last_build("THT")["joints"] == 8, solder.last_build("THT")
     assert all(closed(obj) and signed_volume(obj) > 0 for obj in pieces().values())
 
     # Kept with the board: a second snapshot builds the same wires, turned as they were

@@ -229,7 +229,7 @@ def main():
         assert math.isclose(wires.STRIP_GAP_M + along(line), 30e-3, rel_tol=0.01), along(line)
     # Every wire closed and turned outward; each wire pad's hole holds its joint
     assert all(closed(obj) and signed_volume(obj) > 0 for obj in found.values())
-    assert solder.last_build("THT")["joints"] == 4, solder.last_build("THT")
+    assert solder.last_build("THT")["joints"] == 8, solder.last_build("THT")
     # The others single wires, each in its own frame's YZ plane
     for reference, number in SINGLE:
         assert np.ptp(centres(found[(reference, number, "jacket")])[:, 0]) < 1e-9, reference
@@ -250,7 +250,7 @@ def main():
     tail = a[a[:, 1] <= pair["start"] - pair["end"] - wires.UNWIND_M + 1e-9]
     assert len(tail) >= 2 and np.ptp(tail[:, 0]) < 1e-6 and np.ptp(tail[:, 2]) < 1e-6, tail
     assert a[-1, 1] < b[-1, 1] - 20e-3  # on past the shorter one's end
-    assert solder.last_build("THT")["joints"] == 4
+    assert solder.last_build("THT")["joints"] == 8
 
     # Twists per cm: one for the pair, both wires take it; fewer turns along the same run
     one.twists_per_cm = 0.5
@@ -280,7 +280,7 @@ def main():
     for number in "12":
         assert np.ptp(centres(found[("J1", number, "jacket")])[:, 0]) < 1e-9, number
     untwisted = vertices((("J1", "1"), ("J1", "2")))
-    assert solder.last_build("THT")["joints"] == 4
+    assert solder.last_build("THT")["joints"] == 8
     # ... the very meshes J1's wires get on nets that do not pair (today's straight wires)
     apply.load_frames(frames(renamed(snapshot, {"BAT+": "BAT1", "BAT-": "BAT2"})))
     assert same(untwisted, vertices((("J1", "1"), ("J1", "2"))))
@@ -294,14 +294,14 @@ def main():
     one.twist_with = "AUTO"
     assert two.twist_with == "AUTO" and pair_of("J1", "1") is not None
     assert same(single, vertices(SINGLE))
-    assert solder.last_build("THT")["joints"] == 4
+    assert solder.last_build("THT")["joints"] == 8
 
     # The Wires column: Look, Direction and Twist with after Colour, Twists per cm after them for a
     # paired wire only, greyed while it does not twist
     rows = drawn(one)
     names = [name for name, _ in rows]
-    assert names.index("twist_with") == names.index("direction") + 1 == names.index("look") + 2 == \
-        names.index("colour") + 3, rows
+    assert names.index("twist_with") == names.index("direction") + 1 == names.index("cable") + 2 == \
+        names.index("look") + 3 == names.index("colour") + 4, rows
     assert ("twist_with", True) in rows and ("twists_per_cm", True) in rows, rows
     one.twist_with = "NONE"
     assert ("twists_per_cm", False) in drawn(two), drawn(two)
@@ -310,7 +310,7 @@ def main():
                for reference, number in SINGLE)
     # Twist with lists Automatic, None and every other wire
     labels = [entry[1] for entry in wires._twist_items(one, None)]
-    assert labels[:2] == ["Automatic", "None"] and len(labels) == 7 and "J1 pad 1 · BAT+" not in labels, labels
+    assert labels[:2] == ["Automatic", "None"] and len(labels) == 11 and "J1 pad 1 · BAT+" not in labels, labels
     # ... each listing's items the very ones listed first: Blender holds their strings past the call
     # (freed, the box drew garbage after a redraw), and reading the value lists none anew
     first = wires._twist_items(one, None)
@@ -327,7 +327,7 @@ def main():
     a, b = (centres(found[("J1", number, "jacket")]) @ back[:3, :3].T + back[:3, 3] for number in "12")
     touching(twisted_run(pair_of("J1", "1"), a), b, OUTSIDE)
     assert apart(found[("J1", "1", "jacket")], found[("J1", "2", "jacket")])
-    assert solder.last_build("THT")["joints"] == 4
+    assert solder.last_build("THT")["joints"] == 8
     two.direction = 0.0
     assert one.direction == 0.0 and same(before, vertices((("J1", "1"), ("J1", "2"))))
 
@@ -369,7 +369,7 @@ def main():
                             40e-3, rel_tol=0.01), reference
     assert all(closed(obj) and signed_volume(obj) > 0 for obj in found.values())
     assert solder.last_build("HAND")["joints"] == 2, solder.last_build("HAND")
-    assert solder.last_build("THT")["joints"] == 4, solder.last_build("THT")
+    assert solder.last_build("THT")["joints"] == 8, solder.last_build("THT")
 
     # Twist with a chosen wire: J4 and J5 back on VOUT and 0V (no KiCad pair), chosen to twist
     apply.load_frames(frames(snapshot))

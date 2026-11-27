@@ -11,17 +11,63 @@ naming each look, the material in the file that draws it, and what it is for: a 
 "jacket", or its "conductor". A .blend without an index offers each of its materials as a
 jacket look of its name. My wires is a folder: each .blend in it is such a library.
 
-What a look's material may read, on every wire:
-- the object attribute COLOUR_ATTRIBUTE ("kls_wire_colour"; an Attribute node of type
-  Object): the wire's jacket colour as the Wires tab sets it (from its net, a standard
-  colour or a custom one), linear RGBA. So one jacket material serves every colour; a
-  material that does not read it keeps its own;
-- the UV map UV_MAP ("kls_wire") of a jacket: U round the wire (0 to 1), V along it in
-  metres, from where the jacket starts (printed text, a stripe, a lay).
+A library may also give end items (API_VERSION 2): a model on a wire's far end (a ferrule,
+a crimp terminal, a plug), listed in the index under "ends":
 
-KiLeidoscope adds its own stage for X-ray and Transparent cases to a look's material, and
-never cuts it (wires have no cross-section). Otherwise the material is drawn as its library made it:
-the colour modes do not repaint it.
+    {"ends": [{"name": "Ferrule 0.5 mm2", "collection": "Ferrule_0p5",
+               "strip": 8.0, "jacket": 0.5, "conductor": [0.6, 1.0]}]}
+
+"collection": the collection in the file holding the item's objects, modelled with the
+wire coming in along -Y and meeting the item at the collection's origin, the item lying
+along +Y (Y: the wire's way on, X and Z round it). "strip" (mm, 0 without): how far the
+bare conductor runs on into the item past the origin. "jacket" (mm, 0 without): where the
+jacket stops, along the wire from the origin (below 0: short of it). "conductor" (mm,
+optional): the conductor diameters the item takes, [smallest, largest]. The wire's Length
+then runs to the item's origin. An object's role (kls_role) "case" or "cover" fades with
+Transparent jackets (the Wires tab); the rest stays as it is.
+
+And cables (API_VERSION 3): a cable model the board's wires connect into, listed under
+"cables":
+
+    {"cables": [{"name": "2-core 0.5 mm2 PVC", "collection": "Cable_2C_0p5", "cores": 2,
+                 "conductor": 0.9, "outside": 2.1, "length": 150.0}]}
+
+"collection": the model, its objects placed together, its +Y the cable's way on (away from
+the board), its +Z up from the board (KiLeidoscope turns it about its +Y so each core's
+attach point lies on its wire's side, no wires crossing: a cable whose cores lie side by
+side may show upside down). In it, an Empty for each core with the custom property
+ATTACH ("kls_wire_attach") its number (1, 2, ...): where that core's board wire joins it,
+coming in along the Empty's -Y and running on along its +Y. Best where the model hides the
+joint (just inside a solid sheath, say): the board wire is the core out of the cable, and its
+tube and a core of the model's own never meet ring for ring. KiLeidoscope sets on the placed
+objects, for a material or Geometry Nodes to read:
+- CORE ("kls_wire_core") objects: their core's wire's colour, the object attribute
+  COLOUR_ATTRIBUTE (linear RGBA): the core's insulation takes the board wire's colour;
+- a Geometry Nodes modifier input named "Length" (any object): the cable's length (m), so
+  the model draws its own length.
+With Bend by hand (API_VERSION 4), a Geometry Nodes modifier input named "Path" (an Object):
+  the cable's way as a curve the user shapes, from the mouth (the model's origin) on, its
+  start heading +Y; the model draws along it (read it in the object's own space: Object Info,
+  Relative). Without Bend by hand, Path is empty: the model draws straight for Length.
+"cores": how many wires it takes: a footprint's, in their pads' order (core 1 the first), then
+those of footprints joining it (the Wires tab's Cable: Join J7's cable);
+"conductor", "outside" (mm): the board wires' conductor and insulation, matching the model's
+cores; "length" (mm): the cable's length to start with; "colours" (optional): each core's
+colour, a name ("white", "orange", ...) or "#rrggbb", or two striped ("white/orange": white
+with an orange stripe), which its board wire takes unless the user or a KiCad field gives it
+one; "pairs" (optional): [{"cores": [1, 2], "lay": 15.0}, ...], cores twisted in pairs (lay:
+mm a turn), whose board wires twist round each other on their way into it.
+
+And along items (API_VERSION 4): a model that sits along a wire's or cable's way (a ferrite
+sleeve, a cable tie), on wires bent by hand, listed under "along":
+
+    {"along": [{"name": "Ferrite sleeve 13 mm", "collection": "Ferrite_sleeve_13",
+                "fits": [4.5, 6.5]}]}
+
+"collection": its objects, modelled with the wire or cable running along +Y through the
+collection's origin, the item round it, its +Z up; KiLeidoscope places them where the way
+reaches the distance set (Along at), turned with it. "fits" (mm, optional): the outsides of
+the wire or cable it takes. A "case" or "cover" role fades with Transparent jackets.
 
 Another add-on reaches this module without knowing how KiLeidoscope was loaded:
 
@@ -31,7 +77,8 @@ Another add-on reaches this module without knowing how KiLeidoscope was loaded:
         wires.add_library("My cables", "C:/.../my_cables.blend")
 
 For other add-ons, public and kept stable: `add_library`, `has_library`, `remove_library`,
-`refresh_all`, INDEX, COLOUR_ATTRIBUTE, UV_MAP and API_VERSION, and the index's keys above.
+`refresh_all`, INDEX, COLOUR_ATTRIBUTE, UV_MAP and API_VERSION, and the index's keys above
+(API_VERSION 1: looks; 2: ends; 3: cables; 4: a cable's Path, along items).
 Versions only add: what is here stays, and API_VERSION counts what was added.
 """
 
@@ -45,7 +92,7 @@ import bpy
 
 from . import focus, settings, state
 
-API_VERSION = 1
+API_VERSION = 4  # 1: looks; 2: end items; 3: cables; 4: a cable's Path, along items
 MODULE_ALIAS = "kileidoscope_wires"  # the name other add-ons look this module up by
 INDEX = "kls_wire_index"  # a library .blend's index: a text datablock of JSON
 COLOUR_ATTRIBUTE = "kls_wire_colour"  # on a wire's objects: its jacket colour (linear RGBA), for a look to read
@@ -57,7 +104,11 @@ SEPARATOR = "|"  # a look's key: "<library key>|<look name>"
 _FILE_UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 _added = {}  # name -> {"name", "blend"}: the libraries add-ons gave, in order
-_indexes = {}  # .blend path -> (modified, [look entries])
+_indexes = {}  # .blend path -> (modified, {"looks": [entries], "ends": [entries]})
+END = "kls_wire_end"  # on an end item's or a cable's collection appended into this file: its key
+ATTACH = "kls_wire_attach"  # on a cable model's Empty: the core whose board wire joins it there (1, 2, ...)
+CORE = "kls_wire_core"  # on a cable model's object: the core whose wire's colour it takes
+MM = 1e-3
 _problems = {}  # library key -> what is wrong with it, for the Wires tab
 
 
@@ -138,15 +189,17 @@ def _blends(path):
 
 
 def _read_index(blend):
-    """A library .blend's looks: [{"name", "material", "for"}], read once per saved version
-    of it. Without an index, each of its materials is a jacket look of its name."""
+    """A library .blend's {"looks": [{"name", "material", "for"}], "ends": [{"name",
+    "collection", "strip" (m), "jacket" (m), "conductor": (smallest, largest) (m) or None}]},
+    read once per saved version of it. Without an index, each of its materials is a jacket
+    look of its name, and it has no ends."""
     modified = os.stat(blend).st_mtime_ns
     cached = _indexes.get(blend)
     if cached is not None and cached[0] == modified:
         return cached[1]
     found = None
     with bpy.data.libraries.load(blend, link=False) as (source, target):
-        materials = list(source.materials)
+        materials, collections = list(source.materials), list(source.collections)
         if INDEX in source.texts:
             target.texts = [INDEX]
     for text in target.texts:
@@ -171,8 +224,92 @@ def _read_index(blend):
                           f"{' or '.join(KINDS)})")
     else:
         looks = [{"name": material, "material": material, "for": "jacket"} for material in materials]
-    _indexes[blend] = (modified, looks)
-    return looks
+    ends = []
+    for entry in found.get("ends", ()) if isinstance(found, dict) and isinstance(found.get("ends"), list) else ():
+        end = _end_entry(entry, collections)
+        if end is None:
+            state.log(f"wire library {blend}: end {entry!r} passed over (no such collection, or a value not a number)")
+        else:
+            ends.append(end)
+    cables = []
+    for entry in found.get("cables", ()) if isinstance(found, dict) and isinstance(found.get("cables"), list) else ():
+        cable = _cable_entry(entry, collections)
+        if cable is None:
+            state.log(f"wire library {blend}: cable {entry!r} passed over (no such collection, or a size not a "
+                      f"number)")
+        else:
+            cables.append(cable)
+    along = []
+    for entry in found.get("along", ()) if isinstance(found, dict) and isinstance(found.get("along"), list) else ():
+        item = _along_entry(entry, collections)
+        if item is None:
+            state.log(f"wire library {blend}: along item {entry!r} passed over (no such collection, or a size not "
+                      f"a number)")
+        else:
+            along.append(item)
+    _indexes[blend] = (modified, {"looks": looks, "ends": ends, "cables": cables, "along": along})
+    return _indexes[blend][1]
+
+
+def _cable_entry(entry, collections):
+    """An index's cable entry as KiLeidoscope keeps it (lengths in metres), or None."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]:
+        return None
+    collection = entry.get("collection", entry["name"])
+    try:
+        cores = int(entry.get("cores", 2))
+        conductor, outside = float(entry["conductor"]) * MM, float(entry["outside"]) * MM
+        length = float(entry.get("length", 150.0)) * MM
+    except (TypeError, ValueError, KeyError):
+        return None
+    if not isinstance(collection, str) or collection not in collections or cores < 1 or not 0 < conductor < outside \
+            or length <= 0:
+        return None
+    colours = entry.get("colours")
+    colours = [str(colour) for colour in colours] if isinstance(colours, list) else []
+    pairs = []
+    for pair in entry.get("pairs", ()) if isinstance(entry.get("pairs"), list) else ():
+        try:
+            one, two = (int(core) for core in pair["cores"])
+            lay = float(pair["lay"]) * MM
+        except (TypeError, ValueError, KeyError):
+            continue
+        if 1 <= one <= cores and 1 <= two <= cores and one != two and lay > 0:
+            pairs.append(((one, two), 1.0 / lay))
+    return {"name": entry["name"], "collection": collection, "cores": cores, "conductor": conductor,
+            "outside": outside, "length": length, "colours": colours, "pairs": pairs}
+
+
+def _along_entry(entry, collections):
+    """An index's along entry as KiLeidoscope keeps it (lengths in metres), or None."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]:
+        return None
+    collection = entry.get("collection", entry["name"])
+    if not isinstance(collection, str) or collection not in collections:
+        return None
+    try:
+        fits = entry.get("fits")
+        fits = None if fits is None else (float(fits[0]) * MM, float(fits[1]) * MM)
+    except (TypeError, ValueError, IndexError):
+        return None
+    return {"name": entry["name"], "collection": collection, "fits": fits}
+
+
+def _end_entry(entry, collections):
+    """An index's end entry as KiLeidoscope keeps it (lengths in metres), or None."""
+    if not isinstance(entry, dict):
+        return None
+    name = entry.get("name")
+    collection = entry.get("collection", name)
+    if not (isinstance(name, str) and name and isinstance(collection, str) and collection in collections):
+        return None
+    try:
+        strip, jacket = float(entry.get("strip", 0.0)) * MM, float(entry.get("jacket", 0.0)) * MM
+        fits = entry.get("conductor")
+        fits = None if fits is None else (float(fits[0]) * MM, float(fits[1]) * MM)
+    except (TypeError, ValueError, IndexError):
+        return None
+    return {"name": name, "collection": collection, "strip": max(strip, 0.0), "jacket": jacket, "conductor": fits}
 
 
 def looks(kind):
@@ -183,7 +320,7 @@ def looks(kind):
     for row in listing():
         try:
             for blend in _blends(row["path"]):
-                for look in _read_index(blend):
+                for look in _read_index(blend)["looks"]:
                     if look["for"] == kind:
                         found.append((SEPARATOR.join((row["key"], look["name"])), look["name"], row["name"]))
             _problems.pop(row["key"], None)
@@ -192,20 +329,125 @@ def looks(kind):
     return found
 
 
-def _find(key):
-    """A look's (.blend, material name) by its key, or None (its library or look gone)."""
+def _find(key, kind="looks"):
+    """A look's or an end's (.blend, its index entry) by its key, or None (its library, or it, gone)."""
     library, _, name = str(key).partition(SEPARATOR)
     row = next((row for row in listing() if row["key"] == library), None)
     if row is None or not name:
         return None
     try:
         for blend in _blends(row["path"]):
-            for look in _read_index(blend):
-                if look["name"] == name:
-                    return blend, look["material"]
+            for entry in _read_index(blend)[kind]:
+                if entry["name"] == name:
+                    return blend, entry
     except (OSError, RuntimeError):
         return None
     return None
+
+
+def cables():
+    """Every library's cables, My wires first: [(key, name, library name, its entry)]."""
+    found = []
+    for row in listing():
+        try:
+            for blend in _blends(row["path"]):
+                for entry in _read_index(blend)["cables"]:
+                    found.append((SEPARATOR.join((row["key"], entry["name"])), entry["name"], row["name"], entry))
+            _problems.pop(row["key"], None)
+        except (OSError, RuntimeError) as error:
+            _problems[row["key"]] = f"Cannot be read: {error}"
+    return found
+
+
+def cable(key):
+    """A cable by its key: (its entry, its model's collection appended into this file, as an
+    end item's is); None when its library or it is gone."""
+    found = _find(key, "cables")
+    if found is None:
+        return None
+    blend, entry = found
+    held = _append_collection(blend, entry["collection"], key)
+    return (entry, held) if held is not None else None
+
+
+def along_items():
+    """Every library's along items, My wires first: [(key, name, library name, its entry)]."""
+    found = []
+    for row in listing():
+        try:
+            for blend in _blends(row["path"]):
+                for entry in _read_index(blend)["along"]:
+                    found.append((SEPARATOR.join((row["key"], entry["name"])), entry["name"], row["name"], entry))
+            _problems.pop(row["key"], None)
+        except (OSError, RuntimeError) as error:
+            _problems[row["key"]] = f"Cannot be read: {error}"
+    return found
+
+
+def along_item(key):
+    """An along item by its key: (its entry, its collection appended into this file, as an
+    end item's is); None when its library or it is gone."""
+    found = _find(key, "along")
+    if found is None:
+        return None
+    blend, entry = found
+    held = _append_collection(blend, entry["collection"], key)
+    return (entry, held) if held is not None else None
+
+
+def ends():
+    """Every library's end items, My wires first: [(key, name, library name, its entry)]."""
+    found = []
+    for row in listing():
+        try:
+            for blend in _blends(row["path"]):
+                for entry in _read_index(blend)["ends"]:
+                    found.append((SEPARATOR.join((row["key"], entry["name"])), entry["name"], row["name"], entry))
+            _problems.pop(row["key"], None)
+        except (OSError, RuntimeError) as error:
+            _problems[row["key"]] = f"Cannot be read: {error}"
+    return found
+
+
+def end(key):
+    """An end item by its key: (its entry, its collection appended into this file once: kept
+    with a fake user, out of the scene, read again when its library's file was saved again,
+    its materials on KiLeidoscope's steady stage); None when its library or it is gone."""
+    found = _find(key, "ends")
+    if found is None:
+        return None
+    blend, entry = found
+    held = _append_collection(blend, entry["collection"], key)
+    return (entry, held) if held is not None else None
+
+
+def _append_collection(blend, name, key):
+    """Collection `name` of library `blend`, appended into this file once under `key` (END;
+    kept with a fake user, out of the scene; read again when the file was saved again), its
+    materials on KiLeidoscope's steady stage; None when it cannot be read."""
+    modified = str(os.stat(blend).st_mtime_ns)
+    for held in bpy.data.collections:
+        if held.get(END) == key:
+            if held.get("kls_wire_end_blend") == blend and held.get("kls_wire_end_modified") == modified:
+                return held
+            held[END] = ""  # a file saved again: read anew (this one goes when nothing uses it)
+    try:
+        with bpy.data.libraries.load(blend, link=False) as (source, target):
+            target.collections = [name] if name in source.collections else []
+    except (OSError, RuntimeError) as error:
+        state.log(f"wire library {blend}: {error}")
+        return None
+    made = next((held for held in target.collections if held is not None), None)
+    if made is None:
+        return None
+    if made.asset_data is not None:
+        made.asset_clear()  # not an asset of this file: its library has it
+    made.use_fake_user = True
+    made[END], made["kls_wire_end_blend"], made["kls_wire_end_modified"] = key, blend, modified
+    for obj in made.all_objects:
+        for slot in obj.material_slots:
+            focus.make_steady(slot.material)  # X-ray's fade and Transparent jackets; never the cut
+    return made
 
 
 def material(key):
@@ -213,9 +455,13 @@ def material(key):
     when its library's file was saved again), with KiLeidoscope's X-ray stage; None when its
     library or look is gone."""
     found = _find(key)
-    if found is None:
-        return None
-    blend, name = found
+    return None if found is None else _append_material(found[0], found[1]["material"], key)
+
+
+def _append_material(blend, name, key):
+    """Material `name` of library `blend`, appended into this file once under `key` (kept
+    with a fake user; read again when the file was saved again), on KiLeidoscope's steady
+    stage; None when it cannot be read."""
     modified = str(os.stat(blend).st_mtime_ns)
     for held in bpy.data.materials:
         if held.get("kls_wire_look") == key:
@@ -235,7 +481,7 @@ def material(key):
         made.asset_clear()  # not an asset of this file: its library has it
     made.use_fake_user = True
     made["kls_wire_look"], made["kls_wire_look_blend"], made["kls_wire_look_modified"] = key, blend, modified
-    focus.make_steady(made)  # X-ray's fade and Transparent cases; never the cut (wires have no cross-section)
+    focus.make_steady(made)  # X-ray's fade and Transparent jackets; never the cut (wires have no cross-section)
     return made
 
 

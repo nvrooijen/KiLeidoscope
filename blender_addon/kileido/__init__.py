@@ -28,7 +28,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 from . import (apply, camera, collisions, columns, cosmetics, cut, dump, edge_plating, findings, findings_draw,
                findings_markers, focus, fold, footprints, high_speed_panel, hole_cut, holes, hotkeys, ims, join,
                kicad_cli, kicad_app, layers, lighting, live, models, packages, parts, phase, pick, poses, protection,
-               render_depth, saved, slots, solder, studio, watcher, wire_libraries, wires)
+               render_depth, saved, slots, solder, studio, watcher, wire_libraries, wire_paths, wires)
 from . import arrangement, boardprops
 from .objects import outline_bounds, view3d_spaces
 from . import state
@@ -916,8 +916,7 @@ def _draw_parts(layout, scene):
                          emboss=False).key = library["key"]
     box.operator(KILEIDO_OT_part_library_add.bl_idname, text="Add library\u2026", icon="ADD")
     _draw_part_selected(layout.box())
-    if parts.has_cases() or wires.has_wires():  # KiCad's models have no case: nothing to fade without a
-        # library's part or a wire's jacket
+    if parts.has_cases():  # KiCad's models have no case: nothing to fade without a library's part
         row = layout.box().row(align=True)
         row.prop(scene, "kileido_see_through", text="Transparent cases")
         amount = row.row(align=True)
@@ -1094,12 +1093,13 @@ def _draw_wires(layout, scene):
     field sets (wires.field_of) shows as its text, not to be changed here; first, the clicked
     pad (`_draw_clicked_pad`) and KiCad fields that give no wire (wires.field_notes)."""
     layout.label(text="Wires")
-    if board.loaded and wires.has_wires():  # the Parts tab's switch: jackets fade with library parts' cases
+    if board.loaded and wires.has_wires():  # the wires' own: their jackets fade, the conductors show
         row = layout.box().row(align=True)
-        row.prop(scene, "kileido_see_through", text="Transparent cases")
+        row.prop(scene, "kileido_wires_see_through", text="Transparent jackets")
         amount = row.row(align=True)
-        amount.active = scene.kileido_see_through
-        amount.prop(scene, "kileido_see_through_amount", text="", slider=True)
+        amount.active = scene.kileido_wires_see_through
+        amount.prop(scene, "kileido_wires_see_through_amount", text="", slider=True)
+        layout.box().prop(scene, "kileido_wires_bendable", text="Bend by hand (trial)")
     _draw_clicked_pad(layout)
     for label, why in wires.field_notes() if board.loaded else ():
         box = layout.box()
@@ -1123,12 +1123,17 @@ def _draw_wires(layout, scene):
             box.label(text=label)
         column = box.column(align=True)
         too_thick = wires.fit_note(item)
+        cabled = wires.cabled(item)
         for name, text in (("gauge", "Gauge"), ("insulation", "Insulation"), ("finish", "Finish"),
-                           ("conductor", "Conductor"), ("colour", "Colour"), *wires.look_rows(item),
-                           ("direction", "Direction"), *wires.pair_rows(item), ("length_mm", "Length (mm)")):
+                           ("conductor", "Conductor"), ("colour", "Colour"), *wires.look_rows(item), ("cable", "Cable"),
+                           *((("cable_length_mm", "Cable length (mm)"),) if cabled else ()),
+                           ("direction", "Direction"), *wires.pair_rows(item), ("length_mm", "Length (mm)"),
+                           ("end", "End"), *wires.along_rows(item)):
             line = column.split(factor=0.4, align=True)
             line.active = ((name != "insulation" or fixed.get("gauge", item.gauge) != "FOOTPRINT")
-                           and (name != "twists_per_cm" or wires.twisted(item)))
+                           and (name != "twists_per_cm" or wires.twisted(item))
+                           and not (cabled and name in ("gauge", "insulation", "twist_with",
+                                                        "twists_per_cm")))  # the cable's
             line.alert = name == "gauge" and too_thick is not None
             line.label(text=text)
             colour = fixed.get("colour", item.colour)
@@ -1147,7 +1152,8 @@ def _draw_wires(layout, scene):
             line.prop(item, name, text="")
             if custom:
                 line.prop(item, "custom_colour", text="")
-        notes = [(too_thick, "ERROR"), (wires.twist_note(item), "INFO"), (wires.look_note(item), "ERROR")]
+        notes = [(too_thick, "ERROR"), (wires.twist_note(item), "INFO"), (wires.look_note(item), "ERROR"),
+                 (wires.end_note(item), "ERROR"), (wires.cable_note(item), "INFO" if cabled else "ERROR")]
         if field is not None:
             notes.append((f"Set by KiCad's field \u201c{field[0]}\u201d" if fixed else None, "LOCKED"))
             notes.append((f"\u201c{field[0]}\u201d: not understood: {', '.join(field[2])}" if field[2] else None,
@@ -1155,6 +1161,11 @@ def _draw_wires(layout, scene):
         for note, icon in notes:
             if note:
                 _draw_wrapped(box, note, icon=icon, margin=COLUMN_WRAP_MARGIN_PX)
+        if wires.bent(item) is not None:  # Bend by hand: click the wire, Tab, move its path's points
+            row = box.row(align=True)
+            row.label(text="Click it, Tab to bend its path", icon="CURVE_BEZCURVE")
+            button = row.operator(wires.KILEIDO_OT_wire_reset_bend.bl_idname, text="", icon="LOOP_BACK")
+            button.footprint_id, button.pad_id = item.footprint_id, item.pad_id
         button = box.operator(wires.KILEIDO_OT_wire_save_look.bl_idname, icon="FILE_TICK")
         button.footprint_id, button.pad_id = item.footprint_id, item.pad_id
 
@@ -2339,9 +2350,23 @@ def _properties():
             update=lambda self, context: parts.show_fields()),
         "kileido_see_through": BoolProperty(
             name="Transparent cases", default=False,
-            description="Every library part's case and every wire's jacket turn see-through, so their insides "
-                        "show (objects with the role \"case\" or \"jacket\"), with or without X-ray mode",
+            description="Every library part's case turns see-through, so its insides show (objects with the role "
+                        "\"case\"), with or without X-ray mode",
             update=lambda self, context: _see_through_update()),
+        "kileido_wires_see_through": BoolProperty(
+            name="Transparent jackets", default=False,
+            description="Every wire's jacket turns see-through, so its conductor shows (an end item's case too), "
+                        "with or without X-ray mode",
+            update=lambda self, context: _see_through_update()),
+        "kileido_wires_bendable": BoolProperty(
+            name="Bend by hand", default=False,
+            description="A trial: each wire (a twisted pair: both) runs on along a curve of its own past its "
+                        "lead, to shape with Blender's tools: click the wire, Tab, move the curve's points",
+            update=lambda self, context: wires._length_changed(None, context)),
+        "kileido_wires_see_through_amount": FloatProperty(
+            name="Transparency", default=0.85, min=0.0, max=1.0, subtype="FACTOR",
+            description="How far Transparent jackets fades the jackets: 1 leaves nothing of them, lower keeps more"),
+            # (the wires' shader reads it from the scene, focus.WIRE_SEE_THROUGH_AMOUNT: nothing to run)
         "kileido_see_through_amount": FloatProperty(
             name="Transparency", default=0.85, min=0.0, max=1.0, subtype="FACTOR",
             description="How far Transparent cases fades the cases: 1 leaves nothing of them, lower keeps more "
@@ -2659,6 +2684,7 @@ def register():
     studio.install()
     parts.install()
     wire_libraries.install()
+    wire_paths.install()
     findings_draw.install()
     findings_markers.install()
     solder.install()
@@ -2695,6 +2721,7 @@ def unregister():
     studio.uninstall()
     parts.uninstall()
     wire_libraries.uninstall()
+    wire_paths.uninstall()
     phase.stop_pulses()
     render_depth.uninstall()
     collisions.uninstall()

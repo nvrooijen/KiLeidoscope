@@ -47,7 +47,7 @@ import numpy as np
 from bpy.props import FloatProperty, StringProperty
 from mathutils import Matrix, Vector
 
-from . import components, cut, focus, materials, models, nodes, shading, solder, wire_libraries
+from . import components, cut, focus, materials, models, nodes, shading, solder, wire_libraries, wire_paths
 from .objects import link_owned, lookup, owned_name, set_visible
 from .state import board, boards, each_loaded
 
@@ -70,7 +70,10 @@ RAMP_STEPS = 8
 WIRED = "kls_wired"  # on a footprint's frame while it has wires: no missing-model box (models.placeholder_visible)
 WIRED_DNP = "kls_wired_dnp"  # on a DNP footprint's frame while its pads have wires of their own: its model
                              # not drawn, the wires take its place (models.wired_dnp)
-CONDUCTOR, JACKET = "conductor", "jacket"
+CONDUCTOR, JACKET, END = "conductor", "jacket", "end"  # a wire's pieces; END: its end item's objects
+MODEL = "cable"  # a cable model's placed objects (wire_libraries cables): pieces of its first core's wire
+CABLE_STEPS = 32  # points along a cable core's way from its straight into its model's attach point
+END_SOURCE = "kls_wire_end_source"  # on an end item's placed object: the collection it was copied from
 JACKET_ROLE = "jacket"  # a role the solder reads as body, never as metal (solder._metal_tree)
 VERSION = 5  # of the geometry below: a change builds every wire again (5: a look's UV map and colour)
 JACKET_GAP_M = 10e-6  # between the conductor and the jacket's inside: no faces shared, no flicker
@@ -219,6 +222,7 @@ def twist_with(item, wanted):
 PLAIN = "PLAIN"
 _look_kept = {}  # every look item ever listed, kept: Blender holds on to their strings past the call
 LOOK_KEYS = {"jacket": "look_key", "conductor": "conductor_look_key"}
+CUT_END = "CUT"  # End: no item, the wire's end cut
 
 
 def _look_entries(kind):
@@ -246,6 +250,427 @@ def _look_property(kind):
         _length_changed(item, None)
 
     return {"items": items, "get": get, "set": put}
+
+
+def _end_entries():
+    """The End list: Cut, then every library's end items, numbered in turn."""
+    entries = [(CUT_END, "Cut", "The wire ends cut, as stripped for the board", 0)]
+    for key, name, library, _entry in wire_libraries.ends():
+        entries.append((key, f"{name} · {library}", f"{name}, from {library}", len(entries)))
+    return entries
+
+
+def _end_items(_item, _context):
+    return [_look_kept.setdefault(entry, entry) for entry in _end_entries()]
+
+
+def _end_get(item):
+    held = item.end_key or CUT_END
+    return next((entry[3] for entry in _end_entries() if entry[0] == held), 0)
+
+
+def _end_set(item, value):
+    key = next((entry[0] for entry in _end_entries() if entry[3] == value), CUT_END)
+    item.end_key = "" if key == CUT_END else key
+    _length_changed(item, None)
+
+
+NO_ALONG = "NO_ALONG"  # Along: none
+
+
+def _along_entries():
+    """The Along list: None, then every library's along items, numbered in turn."""
+    entries = [(NO_ALONG, "None", "Nothing along the way", 0)]
+    for key, name, library, _entry in wire_libraries.along_items():
+        entries.append((key, f"{name} · {library}", f"{name}, from {library}", len(entries)))
+    return entries
+
+
+def _along_items(_item, _context):
+    return [_look_kept.setdefault(entry, entry) for entry in _along_entries()]
+
+
+def _along_get(item):
+    held = item.along_key or NO_ALONG
+    return next((entry[3] for entry in _along_entries() if entry[0] == held), 0)
+
+
+def _along_set(item, value):
+    key = next((entry[0] for entry in _along_entries() if entry[3] == value), NO_ALONG)
+    item.along_key = "" if key == NO_ALONG else key
+    _length_changed(item, None)
+
+
+def along_rows(item):
+    """The Wires column's Along rows: on a wire that owns a path (Bend by hand: a wire, a
+    twisted pair's first, a cable's first core), while a library offers along items or it
+    has one."""
+    owns = any(path is not None and not path.get(wire_paths.PARKED)
+               for path in (wire_paths.find(item.footprint_id, item.pad_id),
+                            wire_paths.find(item.footprint_id, item.pad_id, wire_paths.ROUTE)))
+    if not wire_paths.enabled() or not owns or not (item.along_key or wire_libraries.along_items()):
+        return ()
+    return (("along", "Along"), ("along_mm", "Along at (mm)"))
+
+
+_conductors = {}  # board key -> {(footprint id, pad id): its conductor's diameter (m)}, as last built
+NO_CABLE = "NO_CABLE"  # Cable: none, single wires
+_cable_notes = {}  # board key -> {footprint id: why its cable is not drawn}
+
+
+JOIN = "join:"  # Cable's choice on a footprint whose wires join another footprint's cable: JOIN + its id
+_cable_cores = {}  # board key -> {footprint id: (cable name, its first footprint's reference, first core, last
+#                   core, joined)}: what `_cable_up` made of each footprint's wires
+
+
+def _cable_owners(item):
+    """Other footprints on `item`'s board whose wires run into a library's cable (Cable: a
+    cable, not a join): [(footprint id, reference, cable name)], by reference."""
+    found = {}
+    for other in getattr(bpy.context.scene, "kileido_wires", ()):
+        if (other.board == item.board and other.footprint_id != item.footprint_id and other.cable_key
+                and not other.cable_key.startswith(JOIN) and other.footprint_id not in found):
+            frame = components.find(components.FRAME, other.footprint_id)
+            found[other.footprint_id] = (frame.get("kls_reference", "?") if frame is not None else "?",
+                                         other.cable_key.partition(wire_libraries.SEPARATOR)[2])
+    return sorted(((owner, reference, name) for owner, (reference, name) in found.items()), key=lambda row: row[1])
+
+
+def _cable_entries(item=None):
+    """The Cable list: None, every library's cables, then (for `item`'s footprint) each other
+    footprint's cable to join, numbered in turn."""
+    entries = [(NO_CABLE, "None", "Single wires", 0)]
+    for key, name, library, _entry in wire_libraries.cables():
+        entries.append((key, f"{name} \u00b7 {library}", f"{name}, from {library}: this footprint's wires its cores, in "
+                                                         f"their pads' order", len(entries)))
+    if item is not None:
+        for owner, reference, name in _cable_owners(item):
+            entries.append((JOIN + owner, f"Join {reference}'s cable",
+                            f"This footprint's wires join {reference}'s cable ({name}): its next cores, in their pads' "
+                            f"order", len(entries)))
+    return entries
+
+
+def _cable_items(item, _context):
+    return [_look_kept.setdefault(entry, entry) for entry in _cable_entries(item)]
+
+
+def _cable_members(item):
+    """The settings of every wire in `item`'s cable: its first footprint's and those joining it."""
+    owner = item.cable_key[len(JOIN):] if item.cable_key.startswith(JOIN) else item.footprint_id
+    return [other for other in getattr(bpy.context.scene, "kileido_wires", ())
+            if other.board == item.board and (other.footprint_id == owner or other.cable_key == JOIN + owner
+                                              or other.footprint_id == item.footprint_id)]
+
+
+def _cable_length_changed(item, context):
+    """One cable length for a cable: every wire of it (a joining footprint's too) takes it,
+    then the wires again."""
+    global _syncing
+    if _syncing:
+        return
+    _syncing = True
+    try:
+        for other in _cable_members(item):
+            if other != item:
+                other.cable_length_mm = item.cable_length_mm
+    finally:
+        _syncing = False
+    _length_changed(item, context)
+
+
+def _cable_get(item):
+    held = item.cable_key or NO_CABLE
+    return next((entry[3] for entry in _cable_entries(item) if entry[0] == held), 0)
+
+
+def _cable_set(item, value):
+    """One cable for a footprint: every wire of it takes the choice."""
+    key = next((entry[0] for entry in _cable_entries(item) if entry[3] == value), NO_CABLE)
+    key = "" if key == NO_CABLE else key
+    for other in getattr(bpy.context.scene, "kileido_wires", ()):
+        if other.board == item.board and other.footprint_id == item.footprint_id:
+            other.cable_key = key
+    _length_changed(item, None)
+
+
+def cable_note(item):
+    """Why a wire's cable is not drawn, or that the wire is one of its cores, for the Wires
+    column; else None."""
+    if not item.cable_key:
+        return None
+    found = _cable_notes.get(_board_key(), {}).get(item.footprint_id)
+    if found:
+        return found
+    if not cabled(item):
+        return None
+    name, owner, first, last, joined = _cable_cores.get(_board_key(), {}).get(item.footprint_id, ("", "", 0, 0, False))
+    if joined:
+        return f"Cores {first} to {last} of {owner}'s cable \u201c{name}\u201d: they run into it"
+    return (f"A core of cable \u201c{name}\u201d: it runs into the cable. Length: how far from the board the "
+            f"cable starts (its first core's)")
+
+
+_cabled = {}  # board key -> {(footprint id, pad id)}: wires running into a cable model, as last built
+
+
+def cabled(item):
+    """The wire is a core of a cable model, drawn so (its size the cable's, it runs into it)."""
+    return (item.footprint_id, item.pad_id) in _cabled.get(_board_key(), set())
+
+
+def _cable_colour(colour):
+    """A cable entry's core colour as a wire's choice takes it (a COLOURS name, "#rrggbb", or
+    two of them striped: "white/orange"), or None."""
+    colour = str(colour).strip().lower().replace(" ", "")
+    parts = colour.split("/")
+    known = all(part in COLOURS or re.fullmatch(r"#[0-9a-f]{6}", part) for part in parts)
+    return colour if known and len(parts) <= 2 else None
+
+
+def _cable_up(jobs):
+    """Footprints whose wires run into a cable model (Cable, on any of them: wire_libraries
+    cables): each wire a core, in its pad's order, taking the cable's core size, its first
+    core's Direction, and its core colour where the cable gives one (unless the wire's Colour
+    or a KiCad field sets one). Other footprints' wires may join it (Cable: Join J7's cable):
+    the next cores, footprint by footprint (by reference), each in its pads' order. The model
+    is placed, in the first footprint's frame, where the first core's Length ends past its
+    way up (along the wires' Direction, its +Z up from the board, turned about its +Y so each
+    core's attach point lies on its wire's side: no wires crossing), and each core's choice
+    takes "cable": where it joins the model ("to", "toward": its core's attach point and the
+    way on there, in its own footprint's frame) and, on the first core, the model
+    ("collection", "model": its place in the frame, "length": the cable's, "tints": each
+    core's colour). A cable that is gone, whose wires are not as many as its cores, or whose
+    model has no attach point for a core, leaves them single wires, with why (`cable_note`)."""
+    notes = _cable_notes.setdefault(_board_key(), {})
+    notes.clear()
+    cores_of = _cable_cores.setdefault(_board_key(), {})
+    cores_of.clear()
+    cabled_now = _cabled.setdefault(_board_key(), set())
+    cabled_now.clear()
+    by_footprint = {}
+    for index, job in enumerate(jobs):
+        by_footprint.setdefault(job[0]["kls_id"], []).append(index)
+    keys, items_of = {}, {}
+    for footprint_id, indices in by_footprint.items():
+        indices.sort(key=lambda index: _number_order(jobs[index][2]))
+        items_of[footprint_id] = [setting(footprint_id, jobs[index][1]) for index in indices]
+        keys[footprint_id] = next((item.cable_key for item in items_of[footprint_id]
+                                   if item is not None and item.cable_key), "")
+    reference_of = {footprint_id: jobs[indices[0]][0].get("kls_reference", "?")
+                    for footprint_id, indices in by_footprint.items()}
+    for footprint_id, key in keys.items():  # joining a footprint that has no cable (or joins one itself)
+        owner = key[len(JOIN):] if key.startswith(JOIN) else None
+        if owner is not None and (not keys.get(owner) or keys[owner].startswith(JOIN)):
+            notes[footprint_id] = (f"Joins {reference_of.get(owner, 'a footprint')}'s cable, which it does not have: "
+                                   f"single wires")
+    for owner, key in keys.items():
+        if not key or key.startswith(JOIN):
+            continue
+        members = [owner] + sorted((footprint_id for footprint_id, other in keys.items() if other == JOIN + owner),
+                                   key=lambda footprint_id: reference_of[footprint_id])
+        indices = [index for footprint_id in members for index in by_footprint[footprint_id]]
+        items = [item for footprint_id in members for item in items_of[footprint_id]]
+        name, reference = key.partition(wire_libraries.SEPARATOR)[2], " and ".join(reference_of[fid] for fid in members)
+
+        def fail(why):
+            for footprint_id in members:
+                notes[footprint_id] = why
+
+        found = wire_libraries.cable(key)
+        if found is None:
+            fail(f"Cable \u201c{name}\u201d is not installed: single wires")
+            continue
+        entry, collection = found
+        if len(indices) != entry["cores"]:
+            fail(f"Cable \u201c{name}\u201d has {entry['cores']} cores; {reference} {'have' if len(members) > 1 else 'has'} "
+                 f"{len(indices)} wire{'' if len(indices) == 1 else 's'}: single wires")
+            continue
+        attach = {int(obj[wire_libraries.ATTACH]): np.array(_world(obj)) for obj in collection.all_objects
+                  if obj.get(wire_libraries.ATTACH) is not None}
+        missing = [core for core in range(1, entry["cores"] + 1) if core not in attach]
+        if missing:
+            fail(f"Cable \u201c{name}\u201d: its model marks no attach point for core {missing[0]}: single wires")
+            continue
+        first = jobs[indices[0]][5]
+        colours = list(entry.get("colours") or ())
+        for core, (index, item) in enumerate(zip(indices, items)):  # before their ways up are worked out
+            choice = jobs[index][5]
+            choice["diameter"], choice["outside"] = round(entry["conductor"], 9), round(entry["outside"], 9)
+            if core:  # the cable's cores run one way: its first core's Direction
+                if "direction" in first:
+                    choice["direction"] = first["direction"]
+                else:
+                    choice.pop("direction", None)
+            colour = _cable_colour(colours[core]) if core < len(colours) else None
+            field = field_of(item) if item is not None else None
+            if colour and (item is None or item.colour == "NET") and "colour" not in (field[1] if field else {}):
+                choice["colour"] = colour
+        origin = np.array(jobs[indices[0]][0].matrix_basis)
+        into = [np.linalg.solve(origin, np.array(jobs[index][0].matrix_basis)) for index in indices]  # in the first's
+        leads = [_lead(jobs[index][4], jobs[index][5]) for index in indices]
+        ahead = leads[0]["heading"][:3, :3] @ np.array((0.0, -1.0, 0.0))  # the wires' way on (Direction)
+        up = np.array((0.0, 0.0, 1.0))
+        across = np.cross(ahead, up)
+        across /= np.linalg.norm(across)
+        up = np.cross(across, ahead)
+        ends = np.array([(move @ np.append(lead["points"][-1], 1.0))[:3] for move, lead in zip(into, leads)])
+        # turned about its +Y so each core's attach point lies on its wire's side (no wires
+        # crossing on their way in): the turn laying the attach points, round their middle,
+        # best over the wires' ends, round theirs (each a complex number: across + i up)
+        spots = np.array([attach[core + 1][[0, 2], 3] for core in range(len(indices))])
+        spots = spots[:, 0] - spots[:, 0].mean() + 1j * (spots[:, 1] - spots[:, 1].mean())
+        offsets = ends - ends.mean(axis=0)
+        fit = complex(np.sum((offsets @ across + 1j * (offsets @ up)) * np.conj(spots)))
+        if abs(fit) > 1e-12:  # (none: the wires' ends in a line along the way on, or one core: kept up)
+            turn = fit / abs(fit)
+            across, up = turn.real * across + turn.imag * up, turn.real * up - turn.imag * across
+        reach = max(first["length"] - leads[0]["length"], MIN_RUN_M)
+        model = np.identity(4)
+        model[:3, 0], model[:3, 1], model[:3, 2] = across, ahead, up
+        model[:3, 3] = ends.mean(axis=0) + ahead * reach
+        length = (items[0].cable_length_mm if items[0] is not None and items[0].cable_length_mm > 0
+                  else entry["length"] * 1e3) * 1e-3
+        tints = [[round(value, 6) for value in (*shading.srgb_to_linear(_jacket_srgb(jobs[index][5]["colour"])), 1.0)]
+                 for index in indices]
+        joints = [model @ attach[core + 1] for core in range(len(indices))]  # in the first footprint's frame
+        pairs = {}  # core -> (its pair's other core, turns a metre): they twist on their way in
+        for (one, two), turns in entry.get("pairs", ()):
+            if max(one, two) <= len(indices):
+                pairs[one - 1], pairs[two - 1] = (two - 1, turns), (one - 1, turns)
+        bows = _bows(ends, [joint[:3, 3] for joint in joints], model,
+                     [jobs[index][5]["outside"] for index in indices], pairs)
+        for core, (index, move) in enumerate(zip(indices, into)):
+            footprint_id, pad_id, choice = jobs[index][0]["kls_id"], jobs[index][1], jobs[index][5]
+            joint = np.linalg.solve(move, joints[core])  # in its own footprint's frame
+            toward = joint[:3, 1] / np.linalg.norm(joint[:3, 1])
+            choice["cable"] = {"core": core, "to": [round(float(value), 9) for value in joint[:3, 3]],
+                               "toward": [round(float(value), 9) for value in toward]}
+            if bows[core]:  # passing another core on the way in: over or under it
+                lift = np.linalg.solve(move[:3, :3], model[:3, 2])  # the cable's up, in its own frame
+                choice["cable"].update(over=bows[core], up=[round(float(value), 9) for value in lift])
+            if core in pairs:  # twisting with its pair's other core on the way in (`_twisted_in`)
+                other, turns = pairs[core]
+                start = np.linalg.solve(move, np.append(ends[other], 1.0))[:3]
+                end = np.linalg.solve(move, joints[other])[:3, 3]
+                choice["cable"]["twist"] = {"from": [round(float(value), 9) for value in start],
+                                            "to": [round(float(value), 9) for value in end], "turns": round(turns, 6)}
+            if core == 0:
+                choice["cable"].update(collection=collection.name, length=round(length, 9), tints=tints,
+                                       model=[round(float(value), 9) for value in model.ravel()])
+            fits = _fits.get(_board_key(), {})
+            if (footprint_id, pad_id) in fits:  # the drill fit: the core's conductor
+                fits[(footprint_id, pad_id)] = (choice["diameter"], fits[(footprint_id, pad_id)][1])
+            _conductors.get(_board_key(), {})[(footprint_id, pad_id)] = choice["diameter"]
+            cabled_now.add((footprint_id, pad_id))
+            held = cores_of.get(footprint_id)
+            cores_of[footprint_id] = (name, reference_of[owner], held[2] if held else core + 1, core + 1,
+                                      footprint_id != owner)
+
+
+def _hermite_weight_at(weight):
+    """Where along `_joined`'s curve (0 to 1) its end's weight (3 s^2 - 2 s^3) is `weight`."""
+    low, high = 0.0, 1.0
+    for _ in range(40):
+        middle = 0.5 * (low + high)
+        if 3 * middle ** 2 - 2 * middle ** 3 < weight:
+            low = middle
+        else:
+            high = middle
+    return 0.5 * (low + high)
+
+
+def _bows(starts, ends, model, outsides, pairs=None):
+    """How each cable core bows on its way in (`_joined`, from `starts` to `ends`: the first
+    footprint's frame) to pass another core that swaps sides with it across the cable (the
+    model's X), as a twisted pair's wires do: where the two pass, one over the other (along
+    the model's Z), their jackets apart; not a twisted pair's two (`pairs`: core -> (its
+    other, turns): they twist round each other). Per core: [(where along, 0 to 1; how far, m)]."""
+    side, rise = model[:3, 0], model[:3, 2]
+    bows = [[] for _ in starts]
+    for one in range(len(starts)):
+        for two in range(one + 1, len(starts)):
+            if (pairs or {}).get(one, (None,))[0] == two:
+                continue
+            before, after = float((starts[one] - starts[two]) @ side), float((ends[one] - ends[two]) @ side)
+            if before * after >= 0.0:
+                continue
+            weight = before / (before - after)  # where they pass, by the curve's end weight
+            apart = (1.0 - weight) * float((starts[one] - starts[two]) @ rise) + weight * float((ends[one] - ends[two]) @ rise)
+            need = 0.5 * (outsides[one] + outsides[two]) * (1.0 + PAIR_GAP) - abs(apart)
+            if need <= 0.0:
+                continue
+            at, sign = round(_hermite_weight_at(weight), 6), 1.0 if apart >= 0.0 else -1.0
+            bows[one].append((at, round(sign * 0.5 * need, 9)))
+            bows[two].append((at, round(-sign * 0.5 * need, 9)))
+    return bows
+
+
+def _twisted_in(start, ahead, end, onward, twist, outside):
+    """A twisted pair's core's way into its cable (`_cable_up`'s "twist": its other core's
+    "from" and "to", "turns" a metre): both round one axis, `_joined`'s way from the middle of
+    their starts to the middle of their attach points; coming together from their pads'
+    spacing to their attach points' over a short way (as `_pair_shape`'s S), then turning
+    round each other, the twist easing in and out, as many turns as the lay gives (whole
+    half turns more or less, to end on their attach points). (points, tangents)."""
+    with_start, with_end, turns = np.array(twist["from"]), np.array(twist["to"]), twist["turns"]
+    first, last = 0.5 * (start + with_start), 0.5 * (end + with_end)
+    span = float(np.linalg.norm(last - first))
+    count = max(CABLE_STEPS, math.ceil(1.5 * turns * span * TWIST_STEPS) + 8)
+    axis, axis_tangents = _joined(first, ahead, last, onward, count)
+    units, spokes = _rings(axis, axis_tangents)
+    units, spokes = np.asarray(units, dtype=float), np.asarray(spokes, dtype=float)
+    binormals = np.cross(units, spokes)
+    run = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(axis, axis=0), axis=1))))
+    total = max(float(run[-1]), 1e-9)
+    near, far = 0.5 * float(np.linalg.norm(start - with_start)), 0.5 * float(np.linalg.norm(end - with_end))
+    converge = min(0.45 * total, max(CONVERGE_TIMES * abs(near - far), CONVERGE_OD * outside))
+    step, _, _ = _smooth(run / converge)
+    radius = far + (near - far) * (1.0 - step)
+    begin = math.atan2(float((start - first) @ binormals[0]), float((start - first) @ spokes[0]))
+    finish = math.atan2(float((end - last) @ binormals[-1]), float((end - last) @ spokes[-1]))
+    wanted = 2.0 * math.pi * turns * max(total - converge, 0.0)
+    turned = finish - begin + 2.0 * math.pi * round((wanted - (finish - begin)) / (2.0 * math.pi))
+    ease, _, _ = _smooth((run - converge) / max(total - converge, 1e-9))
+    angle = begin + turned * ease
+    points = axis + radius[:, None] * (np.cos(angle)[:, None] * spokes + np.sin(angle)[:, None] * binormals)
+    lead_in, _, _ = _smooth(run / converge)  # exactly from its start, exactly onto its attach point
+    lead_out, _, _ = _smooth((run - (total - converge)) / converge)
+    points += (1.0 - lead_in)[:, None] * (start - points[0]) + lead_out[:, None] * (end - points[-1])
+    tangents = np.gradient(points, axis=0)
+    tangents[0], tangents[-1] = ahead * float(np.linalg.norm(tangents[0])), onward * float(np.linalg.norm(tangents[-1]))
+    return points, tangents
+
+
+def _bowed(points, tangents, bows, lift):
+    """A cable core's way in (`_joined`'s points and tangents) bowed along `lift` (unit), each
+    of `bows` ((where along, 0 to 1; how far, m)) a smooth bump at its place, none at the ends."""
+    s = np.linspace(0.0, 1.0, len(points))
+    points, tangents = np.array(points, dtype=float), np.array(tangents, dtype=float)
+    for at, far in bows:
+        at = min(max(at, 0.05), 0.95)
+        t = np.where(s <= at, s / (2.0 * at), 0.5 + (s - at) / (2.0 * (1.0 - at)))
+        rate = np.where(s <= at, 1.0 / (2.0 * at), 1.0 / (2.0 * (1.0 - at)))
+        points += (far * np.sin(math.pi * t) ** 2)[:, None] * lift
+        tangents += (far * 2.0 * math.pi * np.sin(math.pi * t) * np.cos(math.pi * t) * rate)[:, None] * lift
+    return points, tangents
+
+
+def end_note(item):
+    """Why a wire's end item is not drawn (its library gone), or that it does not take this
+    wire's conductor, for the Wires column; else None."""
+    if not item.end_key:
+        return None
+    name = item.end_key.partition(wire_libraries.SEPARATOR)[2]
+    found = wire_libraries.end(item.end_key)
+    if found is None:
+        return f"End \u201c{name}\u201d is not installed: the wire ends cut"
+    fits = found[0]["conductor"]
+    diameter = _conductors.get(_board_key(), {}).get((item.footprint_id, item.pad_id))
+    if fits is not None and diameter is not None and not fits[0] - 1e-9 <= diameter <= fits[1] + 1e-9:
+        return (f"End \u201c{name}\u201d takes {fits[0] * 1e3:.2f} to {fits[1] * 1e3:.2f} mm conductors; "
+                f"this wire's is {diameter * 1e3:.2f} mm")
+    return None
 
 
 def look_note(item):
@@ -371,6 +796,30 @@ class KILEIDO_PG_wire(bpy.types.PropertyGroup):
         name="Look", description="The jacket's look: Plain, or one from a wire library (My wires, or an "
                                  "add-on's). A look takes the wire's colour where its material reads it",
         **_look_property("jacket"))
+    cable_key: StringProperty()  # Cable's choice, the same on every wire of a footprint: "" (None), or a key
+    cable: bpy.props.EnumProperty(
+        name="Cable", items=_cable_items, get=_cable_get, set=_cable_set,
+        description="A cable from a wire library: this footprint's wires become its cores, in their pads' order, "
+                    "and run on together in its sheath. None: single wires")
+    cable_length_mm: FloatProperty(
+        name="Cable length", default=0.0, min=0.0, max=10000.0, soft_max=1000.0, precision=1,
+        description="The cable's length from where its cores join it (mm), the same for every wire of the "
+                    "footprint; 0: the cable's own", update=_cable_length_changed)
+    along_key: StringProperty()  # Along's choice: "" (None), or "library key|along item name"
+    along: bpy.props.EnumProperty(
+        name="Along", items=lambda item, context: _along_items(item, context), get=lambda item: _along_get(item),
+        set=lambda item, value: _along_set(item, value),
+        description="An item along the wire's or cable's way (a ferrite sleeve), from a wire library: with Bend by "
+                    "hand, on this wire's path (a twisted pair's, a cable's)")
+    along_mm: FloatProperty(
+        name="Along at", default=40.0, min=0.0, max=10000.0, soft_max=500.0, precision=1,
+        description="How far along its path the along item sits (mm), from where the path starts (a cable's: its "
+                    "mouth)", update=lambda item, context: _length_changed(item, context))
+    end_key: StringProperty()  # End's choice: "" (Cut), or "library key|end name"
+    end: bpy.props.EnumProperty(
+        name="End", items=_end_items, get=_end_get, set=_end_set,
+        description="What the wire's far end ends in: Cut, or an end item from a wire library (a ferrule, a "
+                    "crimp terminal, a plug). Length runs to where the wire meets it")
     conductor_look_key: StringProperty()  # Conductor look's choice, as look_key
     conductor_look: bpy.props.EnumProperty(
         name="Conductor look", description="The conductor's look: Plain (its finish), or one from a wire library",
@@ -870,6 +1319,8 @@ def refresh():
     own = set()  # other footprints with wires of their own (clicked, a field's): a DNP one's model not drawn
     fits = _fits.setdefault(_board_key(), {})
     fits.clear()
+    diameters = _conductors.setdefault(_board_key(), {})  # (`end_note`)
+    diameters.clear()
     for frame, pad_ids in work:
         through, flat = wire_spec(frame), pad_spec(frame)
         pads = frame["kls_pads"]
@@ -911,6 +1362,9 @@ def refresh():
             sequence += choice.pop("sequenced")
             jobs.append((frame, pad_id, str(number), str(net), shape, choice))
             wanted.update(((frame["kls_id"], pad_id, CONDUCTOR), (frame["kls_id"], pad_id, JACKET)))
+            if "end" in choice:
+                wanted.add((frame["kls_id"], pad_id, END))
+            diameters[(frame["kls_id"], pad_id)] = choice["diameter"]
             if through or flat:
                 wired.add(frame["kls_id"])
             else:
@@ -930,19 +1384,33 @@ def refresh():
             box = components.find(components.PLACEHOLDER, frame["kls_id"])
             if box is not None:
                 set_visible(box, models.placeholder_visible(frame, frame["kls_id"]))
-    _pairs(jobs)  # a twisted pair's way on: "pair" in both its wires' choices
+    _cable_up(jobs)  # a cable's cores: its size, where its model is, "cable" in their choices
+    twisted = _pairs(jobs)  # a twisted pair's way on: "pair" in both its wires' choices (a cable's cores too)
+    _bend_up(jobs, twisted, wanted)  # Bend by hand: "bend" in their choices, their paths as wanted
     for frame, pad_id, number, _net, shape, choice in jobs:
+        if "model" in choice.get("cable", {}):
+            wanted.add((frame["kls_id"], pad_id, MODEL))
         inputs = (VERSION, shape, choice)  # `choice`: named settings, each feature its own keys
-        changed |= _wire(frame, pad_id, number, inputs)
+        changed |= _wire(frame, pad_id, number, inputs, (VERSION, shape, _keyed(choice)))
+        if "bend" in choice:
+            _hook_bend(frame["kls_id"], pad_id, choice)
+        if "model" in choice.get("cable", {}):
+            _hook_model(frame["kls_id"], pad_id, choice["cable"])
+        _along_up(frame, pad_id, number, choice, wanted)
     for obj in [obj for obj in board.collection.all_objects if obj.get(FOOTPRINT) is not None]:
         if (obj[FOOTPRINT], obj.get(PAD), obj.get(PIECE)) not in wanted:
+            if obj.get(PIECE) in (wire_paths.PATH, wire_paths.ROUTE):  # a path: kept, hidden (it may come back)
+                if not obj.get(wire_paths.PARKED):
+                    wire_paths.park(obj)
+                continue
             mesh = obj.data
             bpy.data.objects.remove(obj)
-            if mesh is not None and mesh.users == 0:
+            if isinstance(mesh, bpy.types.Mesh) and mesh.users == 0:  # (an end item's: the library's, kept)
                 bpy.data.meshes.remove(mesh)
             changed = True
     _follow_cut_here(cut.plane_state())  # a wire on the cut plane's removed side hidden
     _drop_unused_looks()
+    _drop_unused_ends()
     if changed:
         solder.invalidate()
 
@@ -1007,18 +1475,22 @@ def _pairs(jobs):
     net's. Each wire's settings learn its partner (PARTNER: the Wires column's Twists per cm).
     Unless Twist with is None in either, each one's choice takes "pair" (`_pair_shape`; Twists
     per cm the chosen pair's first wire's, KiCad's pair's "+"/"P" wire's) where they line up;
-    not lined up, or too short to come together, both stay single wires."""
+    not lined up, or too short to come together, both stay single wires. Returns the pairs
+    that twist: [(first's job index, second's)]."""
     ids = [f"{job[0]['kls_id']}/{job[1]}" for job in jobs]
     items = [setting(job[0]["kls_id"], job[1]) for job in jobs]
     wants = [item.twist_partner if item is not None else AUTO for item in items]
     index_of = {wire: index for index, wire in enumerate(ids)}
     partners, found = {}, []  # job index -> its partner's; (first, second, lineup) each pair
+    cabled_jobs = {index for index, job in enumerate(jobs) if "cable" in job[5]}  # they run into its model
     for first, wanted in enumerate(wants):
         second = index_of.get(wanted)
-        if second is not None and second > first and wants[second] == ids[first]:
+        if (second is not None and second > first and wants[second] == ids[first]
+                and not {first, second} & cabled_jobs):
             partners[first], partners[second] = second, first
             found.append((first, second, _lineup(jobs[first], jobs[second])))
-    free = [index for index in range(len(jobs)) if index not in partners]  # (a chosen wire gone: Automatic)
+    free = [index for index in range(len(jobs))  # (a chosen wire gone: Automatic)
+            if index not in partners and index not in cabled_jobs]
     nets = {jobs[index][3] for index in free}
     for net in sorted(nets):
         other = pair_partner(net, nets)
@@ -1036,12 +1508,15 @@ def _pairs(jobs):
                 continue
             partners[first], partners[second] = second, first
             found.append((first, second, lineup))
+    twisted = []
     for first, second, lineup in found:
         if lineup is not None and NONE not in (wants[first], wants[second]):
             turns = 100.0 * (items[first].twists_per_cm if items[first] is not None else TWISTS_PER_CM)
             shapes = _pair_shape(lineup, (jobs[first][5], jobs[second][5]), turns)
             for index, shape in zip((first, second), shapes or ()):
                 jobs[index][5]["pair"] = shape
+            if shapes:
+                twisted.append((first, second))
     key = _board_key()
     for stale in [stale for stale in _last_pairs if stale[0] == key]:
         del _last_pairs[stale]
@@ -1052,6 +1527,7 @@ def _pairs(jobs):
         mark = f"{jobs[partners[index]][0]['kls_id']}/{jobs[partners[index]][1]}" if index in partners else ""
         if item is not None and item.get(PARTNER, "") != mark:
             item[PARTNER] = mark  # (an IDProperty: no update)
+    return twisted
 
 
 def _choices(frame, pad_id, net, sequence, size, route, fixed=None):
@@ -1096,7 +1572,13 @@ def _choices(frame, pad_id, net, sequence, size, route, fixed=None):
             else None
         if found is not None:
             looks[f"{kind}_look"] = found.name
-    return {**looks, "diameter": round(diameter, 9), "outside": round(outside, 9), "colour": colour,
+    ending = {}  # an end item: its collection by its name in this file (read again: built again), where the
+    found = wire_libraries.end(item.end_key) if item is not None and item.end_key else None  # jacket stops,
+    if found is not None:  # how far the conductor runs on into it
+        entry, collection = found
+        ending["end"] = {"collection": collection.name, "strip": round(entry["strip"], 9),
+                         "jacket": round(entry["jacket"], 9)}
+    return {**looks, **ending, "diameter": round(diameter, 9), "outside": round(outside, 9), "colour": colour,
             "length": round(length, 9), "finish": finish, "sequenced": int(from_net not in ("red", "black")),
             **({"direction": direction} if direction else {}), **_conductor_choice(frame, item, diameter)}
 
@@ -1122,33 +1604,57 @@ def _number_order(number):
     return (0, int(number), "") if number.isdigit() else (1, 0, number)
 
 
-def _wire(frame, pad_id, number, inputs):
+def _wire(frame, pad_id, number, inputs, keyed=None):
     """One pad's wire, from `inputs`: (VERSION, its shape, its choice). The shape: ("through",
     its pad in the frame, the board's thickness, strain-relief holes) or ("flat", its pad's
     middle across, far and near end along the frame's Y). The choice (`_choices`): a dict of
     named settings, "diameter", "outside", "colour" (a COLOURS name or a custom colour's
     key), "length", "finish" ("tinned" or "bare"), and whatever a feature adds. Built again
     only when they changed or its meshes were emptied (a snapshot clears what it did not
-    touch). True when built."""
-    key = hashlib.sha1(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    touch). True when built. `keyed`: what to tell a change by, when not all of `inputs` (a
+    bent wire's Length: its path's)."""
+    key = hashlib.sha1(json.dumps(keyed or inputs, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     footprint_id = frame["kls_id"]
-    pieces = [components.find(components.WIRE, footprint_id, pad_id, piece) for piece in (CONDUCTOR, JACKET)]
+    cable = inputs[2].get("cable") or {}
+    names = (CONDUCTOR, JACKET)
+    pieces = [components.find(components.WIRE, footprint_id, pad_id, piece) for piece in names]
     reference = frame.get("kls_reference", "")
-    if all(obj is not None and obj.get(KEY) == key and len(obj.data.vertices) for obj in pieces):
-        for obj, piece in zip(pieces, (CONDUCTOR, JACKET)):
+    ends = _end_objects(footprint_id, pad_id)
+    models = _placed_objects(footprint_id, pad_id, MODEL)
+    if (all(obj is not None and obj.get(KEY) == key and len(obj.data.vertices) for obj in pieces)
+            and all(obj.get(KEY) == key for obj in ends) and bool(ends) == ("end" in inputs[2])
+            and all(obj.get(KEY) == key for obj in models) and bool(models) == ("model" in cable)):
+        for obj, piece in zip(pieces, names):
             components.rename(obj, components.wire_name(reference, number, piece))  # a renumbered part
+            board.touched.add(obj.name)
+        for index, obj in enumerate(ends):
+            components.rename(obj, components.wire_name(reference, number, f"{END} {index + 1}"))
+            board.touched.add(obj.name)
+        for index, obj in enumerate(models):
+            components.rename(obj, components.wire_name(reference, number, f"{MODEL} {index + 1}"))
             board.touched.add(obj.name)
         return False
     _, shape, choice = inputs
     diameter, outside, colour, finish = (choice[key] for key in ("diameter", "outside", "colour", "finish"))
+    if "bend" in choice:  # bent by hand: the lead's centre line, swept on along the path by `_hook_bend`
+        return _bent_wire(frame, pad_id, number, choice, key, _bend_line(shape, choice)[:3], shape[0])
     points, tangents, strip = _centre_line(shape, choice)
-    meshes = {CONDUCTOR: (_tube(points, tangents, diameter / 2),
-                          _look_material(choice.get("conductor_look")) or _material_conductor(finish), points),
-              JACKET: (_tube(points[strip:], tangents[strip:], outside / 2, diameter / 2 + JACKET_GAP_M),
-                       _look_material(choice.get("jacket_look")) or _material_jacket(colour), points[strip:])}
+    conductor, jacket = (points, tangents), (points[strip:], tangents[strip:])
+    ending = choice.get("end")
+    if ending is not None:  # the conductor runs on into the item; the jacket stops where its entry says
+        ahead = np.asarray(tangents[-1], dtype=float) / np.linalg.norm(tangents[-1])
+        if ending["strip"] > 1e-9:
+            conductor = (np.vstack((points, points[-1] + ahead * ending["strip"])), np.vstack((tangents, ahead)))
+        jacket = _trimmed(*jacket, ending["jacket"])
+    meshes = {CONDUCTOR: (_tube(*conductor, diameter / 2),
+                          _look_material(choice.get("conductor_look")) or _material_conductor(finish), conductor[0]),
+              JACKET: (_tube(*jacket, outside / 2, diameter / 2 + JACKET_GAP_M),
+                       _look_material(choice.get("jacket_look")) or _material_jacket(colour), jacket[0])}
     tint = (*shading.srgb_to_linear(_jacket_srgb(colour)), 1.0)  # what a look reads (wire_libraries.COLOUR_ATTRIBUTE)
-    for obj, piece in zip(pieces, (CONDUCTOR, JACKET)):
+    for obj, piece in zip(pieces, names):
         (vertices, faces, smooth), material, line = meshes[piece]
+        if obj is not None:
+            wire_paths.unhook(obj)  # (bent by hand before)
         name = components.wire_name(reference, number, piece)
         mesh = bpy.data.meshes.new(name)
         mesh.from_pydata(vertices.tolist(), [], faces)
@@ -1175,11 +1681,377 @@ def _wire(frame, pad_id, number, inputs):
             _strands(obj, choice, material, shape[0], strip)
         components.attach(obj, frame, Matrix.Identity(4))
         components.rename(obj, name)
-        focus.wire_focus(obj)  # never cut; its jacket see-through with Transparent cases
+        focus.wire_focus(obj)  # never cut; its jacket see-through with Transparent jackets
         set_visible(obj, True)
         obj[CUT_AWAY] = 0  # (`refresh` hides it again where the cut plane leaves it)
         board.touched.add(obj.name)
+    _place_end(frame, pad_id, reference, number, key, ending, points, tangents)
+    _place_model(frame, pad_id, reference, number, key, cable)
     return True
+
+
+def _keyed(choice):
+    """What tells a wire's change (`_wire`'s `keyed`): a bent one's Length and a pair's end
+    are its path's (wire_paths.ensure), not its meshes'."""
+    if "bend" not in choice:
+        return choice
+    keyed = {name: value for name, value in choice.items() if name != "length"}
+    if "pair" in keyed:
+        keyed["pair"] = {name: value for name, value in keyed["pair"].items() if name not in ("end", "on")}
+    return keyed
+
+
+def _bend_line(shape, choice):
+    """A bent wire's centre line up to its path (wire_paths): its lead (`_lead`); a pair's on
+    to where its twist has set in. (points, tangents, the index where the jacket starts, its
+    length there as Length counts it)."""
+    lead = _lead(shape, choice)
+    pair = choice.get("pair")
+    if pair is None:
+        return lead["points"], lead["tangents"], lead["strip"], lead["length"]
+    set_in = pair["onset"] + pair["settle"]
+    w = _pair_samples(pair, set_in)
+    tail, onward = _pair_at(pair, np.append(w[w < set_in - 1e-9], set_in))
+    tail, onward = _moved(lead["heading"], tail, onward)
+    run = np.vstack((lead["points"][-1:], tail))
+    return (np.vstack((lead["points"], tail)), np.vstack((lead["tangents"], onward)), lead["strip"],
+            lead["length"] + float(np.linalg.norm(np.diff(run, axis=0), axis=1).sum()))
+
+
+def _bend_up(jobs, twisted, wanted):
+    """Bend by hand (wire_paths): each plain wire and twisted pair (no end item, no cable)
+    takes "bend" in its choice: its path's owner (the wire; a pair's first), where the path
+    starts ("anchor", in its own footprint's frame) and the wire's "offset" from it there
+    (a pair's), "turns" a metre, "step", "lead" (its length before the path) and "factor"
+    (its length along the path per metre of path). Its path made, kept or stretched to its
+    Length (the shorter wire's, a pair's), and wanted."""
+    if not wire_paths.enabled():
+        return
+    for frame, pad_id, number, _net, shape, choice in jobs:  # a cable's path, on its first core's wire
+        cable = choice.get("cable", {})
+        if "model" in cable:
+            model = np.array(cable["model"]).reshape(4, 4)
+            cable["route"] = 1  # (its model drawn along it: `_hook_model`)
+            wire_paths.ensure(frame, pad_id, frame.get("kls_reference", ""), number, model[:3, 3], model[:3, 1],
+                              cable["length"], wire_paths.ROUTE)
+            wanted.add((frame["kls_id"], pad_id, wire_paths.ROUTE))
+    partner = {}
+    for first, second in twisted:
+        partner[first], partner[second] = second, first
+    for index, (frame, pad_id, number, _net, shape, choice) in enumerate(jobs):
+        other = partner.get(index)
+        if "end" in choice or "cable" in choice or (other is not None and "end" in jobs[other][5]):
+            continue
+        if other is not None and other < index:
+            continue  # (made with its pair's first)
+        wires_here = [index] if other is None else [index, other]
+        owner = [frame["kls_id"], pad_id]
+        reaches, parts = [], []
+        for each in wires_here:
+            each_shape, each_choice = jobs[each][4], jobs[each][5]
+            lead = _lead(each_shape, each_choice)
+            ahead = lead["heading"][:3, :3] @ np.array((0.0, -1.0, 0.0))
+            pair = each_choice.get("pair")
+            before = _bend_line(each_shape, each_choice)[3]
+            if pair is None:
+                anchor, offset, turns, factor, step = lead["points"][-1], np.zeros(3), 0.0, 1.0, wire_paths.STEP_M
+            else:
+                set_in = pair["onset"] + pair["settle"]
+                middle = np.array((pair["axis"][0], pair["start"] - set_in, pair["axis"][1] + pair["lift"]))
+                on, _ = _pair_at(pair, (set_in,))
+                (anchor, at), _ = _moved(lead["heading"], np.vstack((middle, on[0])), np.zeros((2, 3)))
+                offset, turns = at - anchor, pair["turns"]
+                factor = math.hypot(1.0, 2.0 * math.pi * pair["radius"] * turns)
+                step = 1.0 / (turns * TWIST_STEPS)
+            each_choice["bend"] = {"owner": owner, "anchor": [round(float(value), 9) for value in anchor],
+                                   "offset": [round(float(value), 9) for value in offset], "turns": round(turns, 6),
+                                   "step": round(step, 9), "lead": round(before, 9), "factor": round(factor, 9)}
+            reaches.append((each_choice["length"] - before) / factor)
+            parts.append((anchor, ahead))
+        anchor, ahead = parts[0]
+        wire_paths.ensure(frame, pad_id, frame.get("kls_reference", ""), number, anchor, ahead, min(reaches))
+        wanted.add((frame["kls_id"], pad_id, wire_paths.PATH))
+
+
+def _bent_wire(frame, pad_id, number, choice, key, line, kind):
+    """A bent wire's conductor and jacket (`_wire`, "bend" in `choice`): their meshes the lead's
+    tubes as a wire's (`line`: its centre line up to the path, `_bend_line`: points, tangents,
+    the index where the jacket starts), each ring's middle marked for the path's sweep
+    (`_hook_bend`, wire_paths.AXIS) that draws them on; so the solder finds the same pin in its
+    hole whether the sweep has run yet or not. Everything else as a wire's (`kind`: its
+    shape's, "through" or "flat")."""
+    points, tangents, strip = line
+    footprint_id, reference = frame["kls_id"], frame.get("kls_reference", "")
+    colour, finish, diameter = choice["colour"], choice["finish"], choice["diameter"]
+    tint = (*shading.srgb_to_linear(_jacket_srgb(colour)), 1.0)
+    made = {CONDUCTOR: (_tube(points, tangents, diameter / 2), points,
+                        _look_material(choice.get("conductor_look")) or _material_conductor(finish)),
+            JACKET: (_tube(points[strip:], tangents[strip:], choice["outside"] / 2, diameter / 2 + JACKET_GAP_M),
+                     points[strip:], _look_material(choice.get("jacket_look")) or _material_jacket(colour))}
+    for piece, ((vertices, faces, smooth), line_points, material) in made.items():
+        obj = components.find(components.WIRE, footprint_id, pad_id, piece)
+        name = components.wire_name(reference, number, piece)
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(vertices.tolist(), [], faces)
+        mesh.polygons.foreach_set("use_smooth", smooth)
+        mesh.materials.append(material)
+        _uv_map(mesh, line_points)
+        rings = len(line_points) * SIDES  # the outer wall's points: each ring's first marks its middle
+        middles = np.zeros((len(vertices), 3))
+        middles[:rings] = np.repeat(np.asarray(line_points, dtype=float), SIDES, axis=0)
+        firsts = np.zeros(len(vertices), bool)
+        firsts[:rings:SIDES] = True
+        mesh.attributes.new(wire_paths.AXIS, "FLOAT_VECTOR", "POINT").data.foreach_set("vector", middles.ravel())
+        mesh.attributes.new(wire_paths.AXIS_START, "BOOLEAN", "POINT").data.foreach_set("value", firsts.tolist())
+        mesh.update()
+        if obj is None:
+            obj = bpy.data.objects.new(name, mesh)
+            obj["kileido_owned"] = 1
+            obj[FOOTPRINT], obj[PAD], obj[PIECE] = footprint_id, pad_id, piece
+            link_owned(obj, "components")
+        else:
+            old = obj.data
+            obj.data = mesh  # a new mesh: the solder sees the wire changed (solder._parts)
+            if old is not None and old.users == 0:
+                bpy.data.meshes.remove(old)
+        obj[KEY] = key
+        obj[wire_libraries.COLOUR_ATTRIBUTE] = tint
+        obj[FLAT] = int(kind == "flat")  # its pad takes a hand-soldered joint (solder._build_hand)
+        obj["kls_side"] = frame.get("kls_side", "top")
+        obj["kls_role"] = solder.CONTACTS if piece == CONDUCTOR else JACKET_ROLE
+        if piece == CONDUCTOR:
+            _strands(obj, {**choice, "strands": None}, material, kind, strip)  # (solid: no strands modifier)
+        components.attach(obj, frame, Matrix.Identity(4))
+        components.rename(obj, name)
+        focus.wire_focus(obj)
+        set_visible(obj, True)
+        obj[CUT_AWAY] = 0
+        board.touched.add(obj.name)
+    _place_end(frame, pad_id, reference, number, key, None, points, points)
+    _place_model(frame, pad_id, reference, number, key, {})
+    return True
+
+
+def _hook_bend(footprint_id, pad_id, choice):
+    """A bent wire's conductor and jacket drawn on along its path (wire_paths.hook), every
+    update (the path may be new: Reset bend)."""
+    bend = choice["bend"]
+    path = wire_paths.find(*bend["owner"])
+    if path is None:
+        return
+    for piece, radius, extra in ((CONDUCTOR, 0.5 * choice["diameter"], wire_paths.STUB_M),
+                                 (JACKET, 0.5 * choice["outside"], 0.0)):
+        obj = components.find(components.WIRE, footprint_id, pad_id, piece)
+        if obj is None:
+            continue
+        wire_paths.hook(obj, path, bend["anchor"], bend["offset"], bend["turns"], radius, extra, bend["step"],
+                        obj.data.materials[0] if len(obj.data.materials) else None)
+        if piece == JACKET:
+            obj[wire_paths.LEAD], obj[wire_paths.FACTOR] = bend["lead"], bend["factor"]
+
+
+def _hook_model(footprint_id, pad_id, cable):
+    """A cable model's placed objects (`_place_model`), every update: their Geometry Nodes'
+    "Path" the cable's path (Bend by hand; else empty: straight), "Length" its length."""
+    route = wire_paths.find(footprint_id, pad_id, wire_paths.ROUTE) if cable.get("route") else None
+    length = wire_paths.length_of(route) if route is not None else cable["length"]
+    for obj in _placed_objects(footprint_id, pad_id, MODEL):
+        for modifier in obj.modifiers:
+            group = modifier.node_group if modifier.type == "NODES" else None
+            if group is None:
+                continue
+            names = {item.name: item.identifier for item in group.interface.items_tree
+                     if item.item_type == "SOCKET" and item.in_out == "INPUT"}
+            changed = False
+            for name, value in (("Path", route), ("Length", length)):
+                if name in names and nodes.modifier_value(modifier, names[name]) != value:
+                    nodes.set_modifier_value(modifier, names[name], value)
+                    changed = True
+            if changed:
+                obj.update_tag()
+
+
+ALONG = "along"  # an along item's placed objects (wire_libraries along items): pieces of its path's owner
+
+
+def _along_up(frame, pad_id, number, choice, wanted):
+    """The along item on the path this wire owns (Bend by hand: its own, a twisted pair's
+    first wire's, a cable's first core's), every update: its library's objects copied once
+    (again when the item changed), each placed by wire_paths.ALONG_GROUP Along at along the
+    path, its start pinned where the wire's or cable's is, its +Z up there (the footprint's
+    +Z; a cable's, its model's)."""
+    footprint_id = frame["kls_id"]
+    item = setting(footprint_id, pad_id)
+    cable = choice.get("cable", {})
+    bend = choice.get("bend")
+    path, anchor, up = None, None, (0.0, 0.0, 1.0)
+    if cable.get("route"):
+        path = wire_paths.find(footprint_id, pad_id, wire_paths.ROUTE)
+        model = np.array(cable["model"]).reshape(4, 4)
+        anchor, up = model[:3, 3], model[:3, 2]
+    elif bend is not None and bend["owner"] == [footprint_id, pad_id]:
+        path, anchor = wire_paths.find(footprint_id, pad_id), bend["anchor"]
+    found = wire_libraries.along_item(item.along_key) if item is not None and item.along_key and path else None
+    placed = _placed_objects(footprint_id, pad_id, ALONG)
+    if found is None:
+        for obj in placed:
+            bpy.data.objects.remove(obj)
+        return
+    entry, collection = found
+    if any(obj.get(KEY) != item.along_key for obj in placed) or not placed:
+        for obj in placed:
+            bpy.data.objects.remove(obj)
+        sources = [source for source in collection.all_objects if source.type in SHAPED_TYPES]
+        placed = []
+        for index, source in enumerate(sources):
+            obj = source.copy()  # (its data shared: the library's mesh, its materials)
+            obj["kileido_owned"] = 1
+            obj[FOOTPRINT], obj[PAD], obj[PIECE], obj[KEY] = footprint_id, pad_id, ALONG, item.along_key
+            obj[END_SOURCE], obj["kls_wire_end_index"] = collection.name, index
+            link_owned(obj, "components")
+            components.attach(obj, frame, Matrix.Identity(4))  # (as modelled round the origin: the modifier places it)
+            focus.wire_focus(obj)
+            placed.append(obj)
+    reference = frame.get("kls_reference", "")
+    for index, obj in enumerate(placed):
+        wire_paths.hook_along(obj, path, anchor, up, item.along_mm * 1e-3)
+        components.rename(obj, components.wire_name(reference, number, f"{ALONG} {index + 1}"))
+        set_visible(obj, True)
+        obj[CUT_AWAY] = 0
+        board.touched.add(obj.name)
+    wanted.add((footprint_id, pad_id, ALONG))
+
+
+def bent(item):
+    """The path a wire is bent along (Bend by hand), or None."""
+    jacket = components.find(components.WIRE, item.footprint_id, item.pad_id, JACKET)
+    return wire_paths.path_for(jacket) if jacket is not None else None
+
+
+class KILEIDO_OT_wire_reset_bend(bpy.types.Operator):
+    bl_idname = "kileido.wire_reset_bend"
+    bl_label = "Reset bend"
+    bl_description = "Make this wire's path straight again, from its Length and Direction (a pair's, both wires')"
+    bl_options = {"REGISTER", "UNDO"}
+
+    footprint_id: StringProperty()
+    pad_id: StringProperty()
+
+    def execute(self, context):
+        item = setting(self.footprint_id, self.pad_id)
+        path = bent(item) if item is not None else None
+        if path is not None:
+            wire_paths.reset(path[FOOTPRINT], path[PAD])
+            _length_changed(item, context)
+        return {"FINISHED"}
+
+
+CLASSES = (*CLASSES, KILEIDO_OT_wire_reset_bend)
+
+
+def _end_objects(footprint_id, pad_id):
+    """A wire's end item's placed objects, in the order they were placed."""
+    return _placed_objects(footprint_id, pad_id, END)
+
+
+def _placed_objects(footprint_id, pad_id, piece):
+    """A wire's placed objects of a library's (an end item's: END, a cable model's: MODEL), in order."""
+    found = [obj for obj in board.collection.all_objects
+             if obj.get(FOOTPRINT) == footprint_id and obj.get(PAD) == pad_id and obj.get(PIECE) == piece]
+    return sorted(found, key=lambda obj: obj.get("kls_wire_end_index", 0))
+
+
+def _place_model(frame, pad_id, reference, number, key, cable):
+    """A cable's model (`cable`: the first core's choice's "cable"; without "model", none)
+    placed again on that core's wire: copies of its collection's objects (their meshes and
+    materials shared), on the footprint's frame where `_cable_up` put it. A CORE object takes
+    its core's wire's colour (wire_libraries.COLOUR_ATTRIBUTE); a Geometry Nodes modifier's
+    "Length" input, the cable's length. Part of the wire: never cut, see-through with
+    Transparent jackets where a case or cover (focus.wire_focus)."""
+    footprint_id = frame["kls_id"]
+    for obj in _placed_objects(footprint_id, pad_id, MODEL):
+        bpy.data.objects.remove(obj)  # (its mesh the library's: kept)
+    collection = bpy.data.collections.get(cable.get("collection", "")) if "model" in cable else None
+    if collection is None:
+        return
+    place = Matrix([cable["model"][row * 4:row * 4 + 4] for row in range(4)])
+    placed = [source for source in collection.all_objects if source.type in SHAPED_TYPES]  # (a list: adding objects
+    for index, source in enumerate(placed):  # to the file while walking the collection would lose its place)
+        obj = source.copy()  # (its data shared; its modifiers its own: their Length set here)
+        obj["kileido_owned"] = 1
+        obj[FOOTPRINT], obj[PAD], obj[PIECE], obj[KEY] = footprint_id, pad_id, MODEL, key
+        obj[END_SOURCE], obj["kls_wire_end_index"] = collection.name, index
+        core = obj.get(wire_libraries.CORE)
+        if core is not None and 1 <= int(core) <= len(cable["tints"]):
+            obj[wire_libraries.COLOUR_ATTRIBUTE] = cable["tints"][int(core) - 1]
+        for modifier in obj.modifiers:
+            group = modifier.node_group if modifier.type == "NODES" else None
+            if group is not None and any(item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name == "Length"
+                                         for item in group.interface.items_tree):
+                nodes.modifier_input(modifier, group, "Length", cable["length"])
+        link_owned(obj, "components")
+        components.attach(obj, frame, place @ _world(source))  # (a library's object: never evaluated)
+        components.rename(obj, components.wire_name(reference, number, f"{MODEL} {index + 1}"))
+        focus.wire_focus(obj)
+        set_visible(obj, True)
+        obj[CUT_AWAY] = 0
+        board.touched.add(obj.name)
+
+
+def _place_end(frame, pad_id, reference, number, key, ending, points, tangents):
+    """The wire's end item (`ending`: `_choices`' "end"), its objects placed again: copies of
+    its collection's (their meshes and materials shared), on the footprint's frame, the
+    collection's origin at the wire's end (`points`, `tangents`: its centre line, Length
+    long), its Y along the wire's way on, its X the wire's ring's (`_rings`: as the tube is
+    turned there). Part of the wire: its pieces (END), never cut, see-through with
+    Transparent jackets where a case or cover (focus.wire_focus). Without one, none."""
+    footprint_id = frame["kls_id"]
+    for obj in _end_objects(footprint_id, pad_id):
+        bpy.data.objects.remove(obj)  # (its mesh the library's: kept)
+    collection = bpy.data.collections.get(ending["collection"]) if ending else None
+    if collection is None:
+        return
+    units, spokes = _rings(points, tangents)
+    ahead, across = np.asarray(units[-1], dtype=float), np.asarray(spokes[-1], dtype=float)
+    place = np.identity(4)
+    place[:3, 0], place[:3, 1], place[:3, 2] = across, ahead, np.cross(across, ahead)
+    place[:3, 3] = points[-1]
+    placed = [source for source in collection.all_objects if source.type in SHAPED_TYPES]
+    for index, source in enumerate(placed):
+        obj = source.copy()  # (its data shared: the library's mesh, its materials)
+        obj["kileido_owned"] = 1
+        obj[FOOTPRINT], obj[PAD], obj[PIECE], obj[KEY] = footprint_id, pad_id, END, key
+        obj[END_SOURCE], obj["kls_wire_end_index"] = collection.name, index
+        link_owned(obj, "components")
+        components.attach(obj, frame, Matrix(place.tolist()) @ _world(source))
+        components.rename(obj, components.wire_name(reference, number, f"{END} {index + 1}"))
+        focus.wire_focus(obj)
+        set_visible(obj, True)
+        obj[CUT_AWAY] = 0
+        board.touched.add(obj.name)
+
+
+SHAPED_TYPES = ("MESH", "CURVE", "SURFACE", "META", "FONT")  # what of an end item's collection is placed
+
+
+def _trimmed(points, tangents, by):
+    """A path (`points`, `tangents`) ending `by` further on (m): run on straight along its
+    last way, or, below 0, cut back along it (two points at least kept)."""
+    points, tangents = np.asarray(points, dtype=float), np.asarray(tangents, dtype=float)
+    if by > 1e-9:
+        ahead = tangents[-1] / np.linalg.norm(tangents[-1])
+        return np.vstack((points, points[-1] + ahead * by)), np.vstack((tangents, ahead))
+    if by > -1e-9:
+        return points, tangents
+    steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    from_end = np.concatenate((np.cumsum(steps[::-1])[::-1], [0.0]))  # each point's way to the end
+    keep = max(int(np.searchsorted(-from_end, by)), 1)  # the points more than -by from the end
+    keep = min(keep, len(points) - 1)
+    over = -by - from_end[keep]  # how far past the last kept point, towards the next, the cut falls
+    share = 1.0 - over / max(steps[keep - 1], 1e-30) if keep < len(points) else 1.0
+    share = min(max(share, 0.0), 1.0)
+    cut_at = points[keep - 1] + (points[keep] - points[keep - 1]) * share
+    return np.vstack((points[:keep], cut_at)), np.vstack((tangents[:keep], tangents[keep]))
 
 
 def _uv_map(mesh, line):
@@ -1290,6 +2162,17 @@ def _centre_line(shape, choice):
     way keeps it and ends in a MIN_RUN_M straight). (points, unit tangents (a pair's: not
     unit), the index where the jacket starts)."""
     lead = _lead(shape, choice)
+    cable = choice.get("cable")
+    if cable is not None:  # a cable's core: on from its way up into its core's attach point in the model
+        ahead = lead["heading"][:3, :3] @ np.array((0.0, -1.0, 0.0))
+        if "twist" in cable:  # twisting with its pair's other core on the way in
+            tail, onward = _twisted_in(lead["points"][-1], ahead, np.array(cable["to"]), np.array(cable["toward"]),
+                                       cable["twist"], choice["outside"])
+        else:
+            tail, onward = _joined(lead["points"][-1], ahead, np.array(cable["to"]), np.array(cable["toward"]))
+        if cable.get("over"):  # passing another core: over or under it (`_bows`)
+            tail, onward = _bowed(tail, onward, cable["over"], np.array(cable["up"]))
+        return np.vstack((lead["points"], tail[1:])), np.vstack((lead["tangents"], onward[1:])), lead["strip"]
     heading, remaining = lead["heading"], choice["length"] - lead["length"]
     end = np.linalg.solve(heading, np.append(lead["points"][-1], 1.0))[:3]  # in the straight's own frame
     if choice.get("pair") is None:
@@ -1298,6 +2181,19 @@ def _centre_line(shape, choice):
         tail, onward = _pair_tail(choice["pair"], end, remaining)
     tail, onward = _moved(heading, tail, onward)
     return np.vstack((lead["points"], tail)), np.vstack((lead["tangents"], onward)), lead["strip"]
+
+
+def _joined(start, ahead, end, onward, count=CABLE_STEPS):
+    """A smooth way from `start` heading `ahead` to `end` heading `onward` (unit vectors): a
+    cubic Hermite curve, its handles as long as the gap. (points (count + 1, 3), tangents)."""
+    span = float(np.linalg.norm(end - start))
+    s = np.linspace(0.0, 1.0, count + 1)[:, None]
+    weights = (2 * s ** 3 - 3 * s ** 2 + 1, s ** 3 - 2 * s ** 2 + s, -2 * s ** 3 + 3 * s ** 2, s ** 3 - s ** 2)
+    rates = (6 * s ** 2 - 6 * s, 3 * s ** 2 - 4 * s + 1, -6 * s ** 2 + 6 * s, 3 * s ** 2 - 2 * s)
+    ends = (start, ahead * span, end, onward * span)
+    points = sum(weight * value for weight, value in zip(weights, ends))
+    tangents = sum(rate * value for rate, value in zip(rates, ends))
+    return points, tangents
 
 
 def _route(thickness, outside, reliefs):
@@ -1589,7 +2485,7 @@ def _follow_cut_here(state):
     origin, normal = np.array(origin), np.array(normal)
     pieces = {}
     for obj in board.collection.all_objects:
-        if obj.get(FOOTPRINT) is not None:
+        if obj.get(FOOTPRINT) is not None and not obj.get(wire_paths.PARKED):
             pieces.setdefault((obj[FOOTPRINT], obj.get(PAD)), []).append(obj)
     for wire in pieces.values():
         removed = on and all(_beyond(obj, origin, normal) for obj in wire)
@@ -1601,18 +2497,32 @@ def _follow_cut_here(state):
 
 def _beyond(obj, origin, normal):
     """Every point of the object's mesh on the plane's removed side (`normal` points there)."""
-    count = len(obj.data.vertices)
-    if not count:
+    if obj.type != "MESH":
         return True
-    co = np.empty(count * 3, np.float64)
-    obj.data.vertices.foreach_get("co", co)
+    if any(modifier.type == "NODES" for modifier in obj.modifiers):  # bent by hand, along, a cable: as drawn
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        mesh = evaluated.to_mesh()
+        try:
+            co = np.empty(len(mesh.vertices) * 3, np.float64)
+            mesh.vertices.foreach_get("co", co)
+        finally:
+            evaluated.to_mesh_clear()
+        if not len(co):
+            return True
+    else:
+        count = len(obj.data.vertices)
+        if not count:
+            return True
+        co = np.empty(count * 3, np.float64)
+        obj.data.vertices.foreach_get("co", co)
     matrix = np.array(_world(obj))
     return bool(((co.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3] - origin) @ normal).min() > 0.0)
 
 
 def _world(obj):
     """The object's world matrix from its parents' as they are set now (`matrix_world` waits
-    for the next depsgraph update: a wire just built, a footprint just moved)."""
+    for the next depsgraph update: a wire just built, a footprint just moved; a library's
+    appended object, in no scene, never has one)."""
     matrix = obj.matrix_basis.copy()
     while obj.parent is not None:
         matrix = obj.parent.matrix_basis @ obj.matrix_parent_inverse @ matrix
@@ -1649,13 +2559,37 @@ def _material(key, name, colour):
         material = materials.make(name, colour)
         board.materials[key] = material
     cut.remove_from(material)  # (a wire material from before took the cut's stage)
-    focus.make_steady(material)  # X-ray, and Transparent cases for a jacket; never the cut (focus.WHOLE)
+    focus.make_steady(material)  # X-ray, and Transparent jackets for a jacket; never the cut (focus.WHOLE)
     materials.paint(material, colour)
     _surface(key, material)
     return material
 
 
 LOOK_PREFIX = "wire:look:"  # board.materials: a look's material (X-ray takes it, the cut leaves it out)
+
+
+def _drop_unused_ends():
+    """End items' collections (wire_libraries.end) no placed object on any board comes from
+    any more go, with what of theirs nothing else uses: an End changed, its library gone, its
+    file read anew."""
+    used = {obj.get(END_SOURCE) for obj in bpy.data.objects if obj.get(END_SOURCE)}
+    for collection in [held for held in bpy.data.collections
+                       if wire_libraries.END in held and held.name not in used]:
+        blocks = [obj.data for obj in collection.all_objects if obj.data is not None]
+        materials_used = [slot.material for obj in collection.all_objects for slot in obj.material_slots
+                          if slot.material is not None]
+        for obj in tuple(collection.all_objects):
+            if obj.users <= 1:
+                bpy.data.objects.remove(obj)
+        bpy.data.collections.remove(collection)
+        for block in blocks + materials_used:
+            try:
+                if block.users == 0:
+                    owner = {"MESH": bpy.data.meshes, "CURVE": bpy.data.curves, "MATERIAL": bpy.data.materials}
+                    if block.id_type in owner:
+                        owner[block.id_type].remove(block)
+            except ReferenceError:  # removed already (shared)
+                continue
 
 
 def _drop_unused_looks():
@@ -1689,20 +2623,71 @@ def _material_conductor(finish):
 
 
 def _material_jacket(colour):
-    """A jacket's material: one per COLOURS name, and one per custom colour ("#rrggbb"). A
-    custom one no wire uses any more goes when another is made: dragging the picker makes
-    one at each step."""
+    """A jacket's material: one per COLOURS name, and one per custom colour ("#rrggbb"); a
+    striped one ("white/orange": white, an orange stripe, as a network cable's cores) one per
+    pair of them. A custom one no wire uses any more goes when another is made: dragging the
+    picker makes one at each step."""
     key = f"wire:jacket:{colour}"
     if colour.startswith("#") and key not in board.materials:
         for old in [old for old, material in board.materials.items()
                     if old.startswith("wire:jacket:#") and material.users == 0]:
             bpy.data.materials.remove(board.materials.pop(old))
-    return _material(key, f"KLS Wire jacket {colour}", _jacket_srgb(colour))
+    material = _material(key, f"KLS Wire jacket {colour}", _jacket_srgb(colour))
+    if "/" in colour:
+        _stripe(material, _jacket_srgb(colour), _jacket_srgb(colour.partition("/")[2]))
+    return material
 
 
 def _jacket_srgb(colour):
-    """A jacket colour's sRGB: a COLOURS name's, or a custom one's ("#rrggbb")."""
+    """A jacket colour's sRGB: a COLOURS name's, or a custom one's ("#rrggbb"); a striped
+    one's ("white/orange"), its own (white)."""
+    colour = colour.partition("/")[0]
     return COLOURS.get(colour) or tuple(int(colour[at:at + 2], 16) / 255 for at in (1, 3, 5))
+
+
+STRIPE = "KLS stripe"  # a striped jacket's colour node (`_stripe`)
+STRIPE_PITCH_M = 12e-3  # a stripe turns once round its wire this far along (typical, unverified)
+STRIPE_SHARE = 0.3  # of the way round the stripe covers
+
+
+def _stripe(material, base, stripe):
+    """A jacket material striped (sRGB `base`, `stripe`): a band STRIPE_SHARE of the way round
+    the wire, turning once each STRIPE_PITCH_M along it, by the wire's UV map
+    (wire_libraries.UV_MAP: U round, V along in metres); lit and flat alike."""
+    tree = material.node_tree
+    nodes, links = tree.nodes, tree.links
+    mix = nodes.get(STRIPE)
+    if mix is None:
+        uv = nodes.new("ShaderNodeUVMap")
+        uv.uv_map = wire_libraries.UV_MAP
+        split = nodes.new("ShaderNodeSeparateXYZ")
+        links.new(uv.outputs["UV"], split.inputs[0])
+
+        def math_node(operation, first, second=None):
+            node = nodes.new("ShaderNodeMath")
+            node.operation = operation
+            for socket, value in zip(node.inputs, (first, second)):
+                if isinstance(value, bpy.types.NodeSocket):
+                    links.new(value, socket)
+                elif value is not None:
+                    socket.default_value = value
+            return node.outputs[0]
+
+        turned = math_node("ADD", split.outputs["X"], math_node("DIVIDE", split.outputs["Y"], STRIPE_PITCH_M))
+        band = math_node("LESS_THAN", math_node("FRACT", turned), STRIPE_SHARE)
+        mix = nodes.new("ShaderNodeMix")
+        mix.data_type, mix.name = "RGBA", STRIPE
+        links.new(band, mix.inputs["Factor"])
+        result = next(socket for socket in mix.outputs if socket.identifier == "Result_Color")
+        for node in nodes:
+            if node.type == "EMISSION":
+                links.new(result, node.inputs["Color"])
+            elif node.type == "BSDF_PRINCIPLED":
+                links.new(result, node.inputs["Base Color"])
+    colour_in = {socket.identifier: socket for socket in mix.inputs}
+    colour_in["A_Color"].default_value = (*shading.srgb_to_linear(base), 1.0)
+    colour_in["B_Color"].default_value = (*shading.srgb_to_linear(stripe), 1.0)
+    _surface(next(key for key, held in board.materials.items() if held == material), material)
 
 
 # --- Stranded conductors ---------------------------------------------------------------------

@@ -178,7 +178,7 @@ def main():
     kileido.register()
     check(sys.modules.get(parts.MODULE_ALIAS) is parts and parts.API_VERSION >= 1, "other add-ons find the module")
     check(parts.my_parts_folder().parts[-2:] == ("KiLeidoscope", "My parts") and
-          Path.home() in parts.my_parts_folder().parents, f"My parts start out with the user's files")
+          Path.home() in parts.my_parts_folder().parents, "My parts start out with the user's files")
     parts.set_my_parts_folder(folder / "my-parts")
     check([row["key"] for row in parts.listing()] == ["my"], "at first: My parts alone")
     library = make_library(folder)
@@ -313,7 +313,8 @@ def main():
     clear = next(node for node in stage.nodes if node.type == "MIX_SHADER" and node.inputs[2].is_linked
                  and node.inputs[2].links[0].from_node.type == "BSDF_TRANSPARENT"
                  and any(link.to_node.type == "GROUP_OUTPUT" for link in node.outputs[0].links))
-    slider = next(node for node in stage.nodes if node.type == "ATTRIBUTE" and node.attribute_type == "VIEW_LAYER")
+    slider = next(node for node in stage.nodes if node.type == "ATTRIBUTE" and node.attribute_type == "VIEW_LAYER"
+                  and node.attribute_name == focus.SEE_THROUGH_AMOUNT)  # Transparent cases' (wires: their own)
 
     def through_maxima(node):
         """Whether `node`'s output reaches the clear mix's factor through MAXIMUM nodes only."""
@@ -332,8 +333,10 @@ def main():
     check(stage.node_tree.name == focus.STEADY_GROUP, "the part's material has the current steady stage")
     # The Transparency slider is read by the stage from the scene, not copied onto objects: keyframed,
     # it animates in the viewport and in renders with nothing run per frame
-    slider = [node for node in stage.node_tree.nodes if node.type == "ATTRIBUTE" and node.attribute_type == "VIEW_LAYER"]
-    check([node.attribute_name for node in slider] == [focus.SEE_THROUGH_AMOUNT], "the stage reads the slider")
+    sliders = [node for node in stage.node_tree.nodes if node.type == "ATTRIBUTE" and node.attribute_type == "VIEW_LAYER"]
+    check(sorted(node.attribute_name for node in sliders) == sorted([focus.SEE_THROUGH_AMOUNT,
+                                                                      focus.WIRE_SEE_THROUGH_AMOUNT]),
+          "the stage reads the sliders (Transparent cases', and the wires' Transparent jackets')")
     bpy.context.scene.kileido_see_through_amount = 0.3
     check(part.get(focus.SEE_THROUGH) == 1.0, "moving the slider leaves the objects as they are")
     bpy.context.scene.kileido_see_through_amount = 0.85

@@ -186,9 +186,10 @@ def main():
     scene.kileido_solder_reflowed = True
     apply.load_frames(b"".join(snapshot_frames(snapshot_from_jsonable(
         json.loads(FIXTURE.read_text(encoding="utf-8"))))))
-    setting("J1", "1").twist_with = "NONE"  # J1's pair twists by default (run_wire_pairs.py): here each runs on its own
+    for reference in ("J1", "J7", "J8"):  # their pairs twist by default (run_wire_pairs.py): here each runs on its own
+        setting(reference, "1").twist_with = "NONE"
     found = conductors()
-    assert len(found) == 6, sorted(found)
+    assert len(found) == 10, sorted(found)
 
     # Stranded (set here: Solid is the default while Stranded is greyed out) and tinned: the
     # footprint's 0.5 mm² wire takes 20 AWG's 7 PVC strands,
@@ -208,7 +209,7 @@ def main():
         check_closed(shape, key)
     obj = found[("J1", "1")]
     assert math.isclose(inputs(obj)["Radius"], 0.45e-3, rel_tol=1e-4)
-    assert solder.last_build("THT")["joints"] == 4 and solder.last_build("HAND")["joints"] == 2
+    assert solder.last_build("THT")["joints"] == 8 and solder.last_build("HAND")["joints"] == 2
 
     # The through-hole joint meets one round wire: its faces along the pin lie on the outline,
     # and within the joint the conductor is one piece
@@ -238,7 +239,7 @@ def main():
     lowest = float(world(obj, shape["co"][np.isin(shape["piece"], strands)])[:, 2].min())
     joint = joint_near(obj, "THT")
     assert lowest > float(joint[:, 2].max()), (lowest, float(joint[:, 2].max()))
-    assert solder.last_build("THT")["joints"] == 4
+    assert solder.last_build("THT")["joints"] == 8
 
     # The cut plane on: the conductor drawn just as it was (wires have no cross-section)
     scene.kileido_cut = True
@@ -272,7 +273,7 @@ def main():
             if finish == "BARE" and count == 7:  # 7/30: its outer ring 3 strands across, 0.76 mm
                 across = 2.0 * from_line(shape["co"], axis(obj)).max()
                 assert abs(across / (3 * 0.254e-3) - 1.0) < 0.02, across
-        assert solder.last_build("THT")["joints"] == 4 and solder.last_build("HAND")["joints"] == 2
+        assert solder.last_build("THT")["joints"] == 8 and solder.last_build("HAND")["joints"] == 2
     print("KLS_STRAND_VERTICES", json.dumps({" · ".join(key): value for key, value in counts.items()}))
 
     # Solid: today's tube, the gauge's solid conductor, drawn as it is
@@ -283,7 +284,7 @@ def main():
     obj.data.vertices.foreach_get("co", co)
     assert np.allclose(2.0 * from_line(co.reshape(-1, 3), axis(obj)), wires.awg_diameter(22), rtol=0.02)
     assert drawn(obj)["piece"].max() == 0
-    assert solder.last_build("THT")["joints"] == 4 and solder.last_build("HAND")["joints"] == 2
+    assert solder.last_build("THT")["joints"] == 8 and solder.last_build("HAND")["joints"] == 2
     item.conductor = "STRANDED"
 
     # A flat wire, bare: solid along its pad, its strands only past it, clear of the hand joint

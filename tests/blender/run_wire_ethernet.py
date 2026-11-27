@@ -1,0 +1,177 @@
+"""Headless Blender checks of a cable joined from two footprints (wires.py Cable: Join J7's
+cable), a cable's core colours (striped ones too) and twisted pairs: J7 and J8 (two-wire footprints, ETH_A+/- and ETH_B+/-)
+twist as two pairs; a library's 4-core cable on J7 alone has too few wires; J8 joining J7's
+cable makes its wires cores 3 and 4. The cores take the cable's colours and J7's
+Direction, each runs into its own attach point (in its own footprint's frame), no two
+through each other; one Cable length for all four. J8 leaving: two twisted pairs again.
+
+blender --background --factory-startup --python tests/blender/run_wire_ethernet.py
+"""
+
+import json
+import math
+import sys
+import tempfile
+from pathlib import Path
+
+import bpy
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "blender_addon"))
+sys.path.insert(0, str(ROOT))
+import kileido  # noqa: E402
+from kileido import apply, kicad_cli, solder, state, wire_libraries, wires  # noqa: E402
+from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
+from kileido_bridge.protocol import snapshot_frames  # noqa: E402
+
+FIXTURE = ROOT / "tests" / "fixtures" / "wire_test.kicad_dump.json"
+LIBRARY = "Test network cables"
+CABLE = f"addon:{LIBRARY}|2-pair test"
+OUTSIDE = 0.95e-3
+ACROSS = (-1.48e-3, -0.52e-3, 0.52e-3, 1.48e-3)  # the attach points across the mouth, 1 mm inside it
+
+
+def tube(name, radius, start, end, sides=16):
+    angles = 2 * math.pi * np.arange(sides) / sides
+    vertices = [(radius * math.cos(a), y, radius * math.sin(a)) for y in (start, end) for a in angles]
+    faces = [(i, (i + 1) % sides, sides + (i + 1) % sides, sides + i) for i in range(sides)]
+    faces += [tuple(range(sides - 1, -1, -1)), tuple(sides + i for i in range(sides))]
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(vertices, [], faces)
+    return bpy.data.objects.new(name, mesh)
+
+
+def make_library(path):
+    model = bpy.data.collections.new("Cable_2P_test")
+    sheath = tube("Test network sheath", 2.3e-3, 0.0, 10e-3)
+    sheath["kls_role"] = "case"
+    model.objects.link(sheath)
+    for core, x in enumerate(ACROSS, start=1):
+        attach = bpy.data.objects.new(f"attach {core}", None)
+        attach.location = (x, 1e-3, 0.0)
+        attach[wire_libraries.ATTACH] = core
+        model.objects.link(attach)
+    index = bpy.data.texts.new(wire_libraries.INDEX)
+    index.write(json.dumps({"cables": [{"name": "2-pair test", "collection": "Cable_2P_test", "cores": 4,
+                                        "conductor": 0.51, "outside": 0.95, "length": 100.0,
+                                        "colours": ["white/orange", "orange", "White / Green", "green", "blue"],
+                                        "pairs": [{"cores": [1, 2], "lay": 15.0}, {"cores": [3, 4], "lay": 18.0}]}]}))
+    bpy.data.libraries.write(str(path), {model, index}, fake_user=True)
+    bpy.data.texts.remove(index)
+    return path
+
+
+def pieces():
+    found = {}
+    for obj in state.board.collection.all_objects:
+        if obj.get(wires.FOOTPRINT) is not None:
+            key = (obj.parent["kls_reference"], obj.parent["kls_pads"][obj[wires.PAD]][0], obj[wires.PIECE])
+            found.setdefault(key, []).append(obj)
+    return found
+
+
+def setting(reference, number="1"):
+    return next(item for label, item in wires.listing() if label.startswith(f"{reference} pad {number} "))
+
+
+def centres(obj):
+    """A hollow tube's (`_tube`'s jacket) rings' middles, in world space."""
+    co = np.empty(len(obj.data.vertices) * 3, np.float64)
+    obj.data.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    line = co[:len(co) // 2].reshape(-1, wires.SIDES, 3).mean(axis=1)
+    matrix = np.array(obj.matrix_world)
+    return line @ matrix[:3, :3].T + matrix[:3, 3]
+
+
+def main():
+    assert bpy.app.background
+    folder = Path(tempfile.mkdtemp(prefix="kls_wire_ethernet_"))
+    kicad_cli.cache_root = lambda: folder / "cache" / "exports"  # never the user's settings or My wires
+    kileido.register()
+    wire_libraries.set_my_wires_folder(folder / "my-wires")
+    scene = bpy.context.scene
+    scene.kileido_show_solder = True
+    scene.kileido_solder_reflowed = True
+    apply.load_frames(b"".join(snapshot_frames(snapshot_from_jsonable(
+        json.loads(FIXTURE.read_text(encoding="utf-8"))))))
+    joints = solder.last_build("THT")["joints"]
+
+    # J7 and J8: a twisted pair each (ETH_A+/-, ETH_B+/-)
+    for reference in ("J7", "J8"):
+        item = setting(reference)
+        assert wires.last_pair(item.footprint_id, item.pad_id) is not None, reference
+    wire_libraries.add_library(LIBRARY, str(make_library(folder / "network.blend")))
+
+    # The 4-core cable on J7 alone: too few wires
+    setting("J7").cable = CABLE
+    assert wires.cable_note(setting("J7")).endswith("has 4 cores; J7 has 2 wires: single wires"), \
+        wires.cable_note(setting("J7"))
+    # J8's Cable list offers J7's cable to join; joined, the four wires its cores
+    j7_id = setting("J7").footprint_id
+    entries = wires._cable_entries(setting("J8"))
+    assert (wires.JOIN + j7_id, "Join J7's cable") in [entry[:2] for entry in entries], entries
+    assert not any(entry[0].startswith(wires.JOIN) for entry in wires._cable_entries(setting("J7")))
+    setting("J8").cable = wires.JOIN + j7_id
+    order = [("J7", "1"), ("J7", "2"), ("J8", "1"), ("J8", "2")]
+    assert all(wires.cabled(setting(*core)) for core in order)
+    assert wires.cable_note(setting("J7")).startswith("A core of cable “2-pair test”")
+    assert wires.cable_note(setting("J8")) == "Cores 3 to 4 of J7's cable “2-pair test”: they run into it"
+    found = pieces()
+    # the cable's colours, T568B's (a striped one's in any case and spacing; a fifth, for no core, unused)
+    for core, colour in zip(order, ("white/orange", "orange", "white/green", "green")):
+        jacket = found[(*core, "jacket")][0]
+        assert jacket.data.materials[0] == state.board.materials[f"wire:jacket:{colour}"], (core, colour)
+    striped = state.board.materials["wire:jacket:white/orange"].node_tree.nodes[wires.STRIPE]
+    stripe = next(socket for socket in striped.inputs if socket.identifier == "B_Color").default_value
+    assert np.allclose(stripe[:3], wires.shading.srgb_to_linear(wires.COLOURS["orange"]), atol=1e-5)
+    assert wires.STRIPE not in state.board.materials["wire:jacket:orange"].node_tree.nodes
+    # no pair twists any more (they are the cable's cores)
+    for reference in ("J7", "J8"):
+        item = setting(reference)
+        assert wires.last_pair(item.footprint_id, item.pad_id) is None, reference
+    # each core runs into its own attach point (world space), on along the cable's +Y
+    bpy.context.view_layer.update()
+    sheath = next(obj for obj in found[("J7", "1", wires.MODEL)] if obj.type == "MESH")
+    place = np.array(sheath.matrix_world)
+    lines = []
+    for core, x in zip(order, ACROSS):
+        line = centres(found[(*core, "jacket")][0])
+        attach = place @ np.array((x, 1e-3, 0.0, 1.0))
+        assert np.allclose(line[-1], attach[:3], atol=1e-6), (core, line[-1], attach[:3])
+        last = (line[-1] - line[-2]) / np.linalg.norm(line[-1] - line[-2])
+        assert float(last @ (place[:3, 1] / np.linalg.norm(place[:3, 1]))) > 0.999, core
+        lines.append(line)
+    # J8's wires head J7's way (its first core's Direction): the same way off the board
+    heads = [line[-1] - line[0] for line in lines]
+    assert all(float(np.dot(head, heads[0])) > 0 for head in heads)
+    # each pair twists on its way in: its two cores wind round each other (their sides across
+    # the cable swap and swap back)
+    across = place[:3, 0] / np.linalg.norm(place[:3, 0])
+    for first, second in ((0, 1), (2, 3)):
+        sides = np.sign((lines[first] - lines[second]) @ across)
+        assert np.count_nonzero(np.diff(sides[sides != 0])) >= 1, (order[first], sides)
+    # no two through each other on their way in
+    for first in range(4):
+        for second in range(first + 1, 4):
+            apart = np.linalg.norm(lines[first][:, None, :] - lines[second][None, :, :], axis=2).min()
+            assert apart > 0.98 * OUTSIDE, (order[first], order[second], apart)
+    # one Cable length for all four
+    setting("J8", "2").cable_length_mm = 80.0
+    assert all(setting(*core).cable_length_mm == 80.0 for core in order)
+    assert solder.last_build("THT")["joints"] == joints
+
+    # J8 leaving: J7's cable too few wires again, J8 a twisted pair again
+    setting("J8").cable = "NO_CABLE"
+    assert wires.cable_note(setting("J7")).endswith("has 4 cores; J7 has 2 wires: single wires")
+    assert wires.last_pair(setting("J8").footprint_id, setting("J8").pad_id) is not None
+    # J7 off the cable: J8's join says it has none
+    setting("J8").cable = wires.JOIN + j7_id
+    setting("J7").cable = "NO_CABLE"
+    assert wires.cable_note(setting("J8")).startswith("Joins J7's cable, which it does not have")
+    print("KLS_WIRE_ETHERNET_OK")
+    kileido.unregister()
+
+
+main()

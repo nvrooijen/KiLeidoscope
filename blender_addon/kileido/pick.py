@@ -11,7 +11,7 @@ Only the live board picks: view-only boards are not in KiCad. With the board cut
 import bpy
 import numpy as np
 
-from . import cut, fold, footprints, poses
+from . import cut, fold, footprints, poses, wire_paths
 from .objects import OUTLINE, lookup, read_attribute, read_coordinates, read_edges, role
 from .state import SLOTS, board, boards, using
 
@@ -181,10 +181,13 @@ def select_part(context, item_id, hit=None, extend=False):
         chosen = [obj for obj in board.collection.all_objects
                   if obj.get(WIRE) == hit[WIRE] and obj.get(WIRE_PAD) == hit.get(WIRE_PAD)
                   and obj.visible_get(view_layer=view_layer)]
+        path = wire_paths.path_for(hit)  # bent by hand: its path too, active (Tab bends it)
+        if path is not None and path.visible_get(view_layer=view_layer) and path not in chosen:
+            chosen.append(path)
         for obj in chosen:
             obj.select_set(True)
         if hit in chosen:
-            view_layer.objects.active = hit
+            view_layer.objects.active = path if path in chosen else hit
             _show_in_outliners(context)
         return None
     frame = footprint_frame(item_id)
