@@ -28,7 +28,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 from . import (apply, camera, collisions, columns, cosmetics, cut, dump, edge_plating, findings, findings_draw,
                findings_markers, focus, fold, footprints, high_speed_panel, hole_cut, holes, hotkeys, ims, join,
                kicad_cli, kicad_app, layers, lighting, live, models, packages, parts, phase, pick, poses, protection,
-               render_depth, saved, slots, solder, studio, watcher)
+               render_depth, saved, slots, solder, studio, watcher, wires)
 from . import arrangement, boardprops
 from .objects import outline_bounds, view3d_spaces
 from . import state
@@ -1083,6 +1083,39 @@ def _draw_collisions(layout):
         button.pair, button.mated = json.dumps([*pair[0], *pair[1]]), False
 
 
+def _draw_wires(layout, scene):
+    """The Wires column: each wire on the board (wires.py) in a box of its settings: gauge,
+    insulation (an AWG gauge's: greyed while the footprint gives the wire), finish, conductor
+    (stranded or solid), colour (a picker beside a custom one), direction, Twist with, for a
+    wire with a pair Twists per cm (greyed while they do not twist, with why: wires.twist_note),
+    and length."""
+    layout.label(text="Wires")
+    rows = wires.listing() if board.loaded else []
+    if not rows:
+        _draw_wrapped(layout.box(), "No wires on this board. KiCad's wire footprints (Connector_Wire, SolderWire) "
+                                    "get one in each pad", margin=COLUMN_WRAP_MARGIN_PX)
+        return
+    for label, item in rows:
+        box = layout.box()
+        box.label(text=label)
+        column = box.column(align=True)
+        for name, text in (("gauge", "Gauge"), ("insulation", "Insulation"), ("finish", "Finish"),
+                           ("conductor", "Conductor"), ("colour", "Colour"), ("direction", "Direction"),
+                           *wires.pair_rows(item), ("length_mm", "Length (mm)")):
+            line = column.split(factor=0.4, align=True)
+            line.active = ((name != "insulation" or item.gauge != "FOOTPRINT")
+                           and (name != "twists_per_cm" or wires.twisted(item)))
+            line.label(text=text)
+            custom = name == "colour" and item.colour == "CUSTOM"
+            line = line.row(align=True) if custom else line
+            line.prop(item, name, text="")
+            if custom:
+                line.prop(item, "custom_colour", text="")
+        note = wires.twist_note(item)
+        if note:
+            _draw_wrapped(box, note, margin=COLUMN_WRAP_MARGIN_PX)
+
+
 def _boards_state():
     """The Boards tab: lit with two boards or more, greyed with one."""
     return "on" if _several_boards() else "unavailable"
@@ -1090,9 +1123,11 @@ def _boards_state():
 
 COLUMNS = {"STUDIO": _draw_studio, "BOARDS": _draw_boards_column, "IMS": _draw_ims, "FLEX": _draw_flex_column,
            "DRC": _draw_findings("DRC"), "LLM": _draw_findings("LLM"),
-           "HIGH_SPEED": _draw_high_speed, "PARTS": _draw_parts}  # columns.TABS keys -> what the column draws
+           "HIGH_SPEED": _draw_high_speed, "PARTS": _draw_parts,
+           "WIRES": _draw_wires}  # columns.TABS keys -> what the column draws
 columns.STATES.update(BOARDS=_boards_state, IMS=_ims_state, FLEX=_flex_state,
                       PARTS=lambda: "on" if board.swapped else "off",
+                      WIRES=lambda: "on" if wires.has_wires() else "off",
                       DRC=lambda: findings.tab_state("DRC"), LLM=lambda: findings.tab_state("LLM"),
                       HIGH_SPEED=_high_speed_state)
 
@@ -2022,7 +2057,8 @@ CLASSES = (KILEIDO_OT_frame_camera, KILEIDO_OT_reset_lights,
            KILEIDO_OT_flex_group, KILEIDO_OT_save_part, KILEIDO_OT_remove_part, KILEIDO_OT_part_choose,
            KILEIDO_MT_part_source, KILEIDO_OT_part_library_add,
            KILEIDO_OT_part_library_remove, KILEIDO_OT_part_default, KILEIDO_MT_part_default, KILEIDO_OT_my_parts_folder,
-           *findings.CLASSES, *high_speed_panel.CLASSES, *columns.CLASSES, *hotkeys.CLASSES, KILEIDO_PT_panel)
+           *findings.CLASSES, *high_speed_panel.CLASSES, *columns.CLASSES, *hotkeys.CLASSES, *wires.CLASSES,
+           KILEIDO_PT_panel)
 _icons = None  # bpy.utils.previews collection with the logo and ICON_FILES
 ICON_FILES = ("logo", "xray", "scissors", "bucket")
 LOGO_SCALE = 6.0  # the logo at the top of the panel, in icon heights
@@ -2172,6 +2208,7 @@ def _properties():
             name="Board", description="Whose layers the list below shows and switches",
             items=_layers_board_items, default=1, update=_layers_board_changed),  # 1: the picked live board
         "kileido_board_rows": CollectionProperty(type=KILEIDO_board_row),
+        "kileido_wires": CollectionProperty(type=wires.KILEIDO_PG_wire),  # each wire's own settings
         "kileido_board_row": IntProperty(
             name="Board", description="The highlighted row of the Boards list: whose layers show below",
             update=_board_row_chosen),
@@ -2563,6 +2600,7 @@ def register():
     findings_draw.install()
     findings_markers.install()
     solder.install()
+    wires.install()  # stranded conductors draw every strand while the cut plane is on
     bpy.app.handlers.load_post.append(_file_loaded)
     bpy.app.handlers.frame_change_pre.append(phase.on_frame)
     bpy.types.TOPBAR_MT_file_import.append(_menu_import)
@@ -2605,6 +2643,7 @@ def unregister():
     findings_draw.uninstall()
     findings_markers.uninstall()
     solder.uninstall()
+    wires.uninstall()
     edge_plating.uninstall()
     for name in _scene_properties():
         delattr(bpy.types.Scene, name)

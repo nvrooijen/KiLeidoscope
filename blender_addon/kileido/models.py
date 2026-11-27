@@ -345,8 +345,10 @@ def dnp_excluded(footprint):
 
 def placeholder_visible(footprint, footprint_id):
     """A footprint's missing-model box shows while it has a model file KiCad would show,
-    none of its models are bound, and it is not an excluded DNP part."""
-    if footprint is None or footprint.get("kls_active") != 1 or dnp_excluded(footprint):
+    none of its models are bound, it is not an excluded DNP part and has no wires (wires.py:
+    KiCad's wire footprints name a model it does not ship)."""
+    if (footprint is None or footprint.get("kls_active") != 1 or dnp_excluded(footprint)
+            or footprint.get("kls_wired") == 1):
         return False
     flags = list(footprint.get("kls_model_visible", ()))
     return (bool(footprint.get("kls_model_paths")) and (not flags or any(flags)) and

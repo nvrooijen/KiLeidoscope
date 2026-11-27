@@ -47,8 +47,12 @@ def apply(header):
     records = header["footprints"]
     for record in records:
         _apply_record(record)
+        _apply_pads(record)
     active_ids = {record["id"] for record in records}
     _retire_missing(active_ids, {record["id"] for record in records if record.get("bbox_nm") is not None})
+    if not board.in_snapshot:  # a snapshot builds them at its end
+        from . import wires  # wires reads frames this module places
+        wires.refresh()
 
 
 def _apply_record(record):
@@ -85,6 +89,34 @@ def _identity(record):
     return (record.get("lib_id", ""), record.get("value", ""),
             tuple(tuple(field) for field in record.get("fields", ())),
             tuple(tuple(pin) for pin in record.get("pins", ())))
+
+
+def _apply_pads(record):
+    """Every pad of the footprint on its frame, SMD and drilled alike: kls_pads, {pad id:
+    [number, net]}; written only when the list changed (a bridge from before pad lists
+    sends none, and the frame keeps what it had)."""
+    pads = record.get("pads")
+    frame = components.find(components.FRAME, record["id"])
+    if pads is None or frame is None:
+        return
+    key = hashlib.sha1(json.dumps(pads).encode("utf-8")).hexdigest()[:16]
+    if frame.get("kls_pads_key") != key:
+        frame["kls_pads"] = {str(pad_id): [str(number), str(net)] for pad_id, number, net in pads if pad_id}
+        frame["kls_pads_key"] = key
+
+
+def pad(pad_id):
+    """A pad by its KiCad id, on the board in use: (its footprint's frame, its number, its
+    net), or None (not a pad, or a bridge from before pad lists)."""
+    if not isinstance(pad_id, str) or board.collection is None:
+        return None
+    group = next((child for child in board.collection.children if child.get("kls_group") == "components"), None)
+    for frame in group.objects if group is not None else ():
+        pads = frame.get("kls_pads") if frame.get("kls_footprint") == 1 else None
+        if pads is not None and pad_id in pads:
+            number, net = pads[pad_id]
+            return frame, str(number), str(net)
+    return None
 
 
 def _short(name):

@@ -15,7 +15,7 @@ from mathutils import Vector
 
 from . import (cosmetics, cut, edge_plating, findings, findings_draw, focus, fold, footprints, highlight, holes, ims,
                laminate, layers, lighting, materials, models, nodes, parts, phase, poses, protection, render_depth,
-               saved, solder, studio, transform)
+               saved, solder, studio, transform, wires)
 from . import kicad_app
 from .client import FrameDecoder
 from .objects import (OUTLINE, VIEW_CLIP_START_M, ensure_groups, hide, lookup, outline_bounds, owned_object,
@@ -165,6 +165,7 @@ def _end_snapshot():
             layers.refresh(row)
     lighting.ensure_studio_lights()
     refresh_ims_warnings()
+    wires.refresh()  # after the sweep above, which empties what the snapshot did not touch
     parts.refresh(settle=False)  # library parts for the footprints; X-ray and the cut below take them in
     focus.refresh()
     cut.refresh()
@@ -482,6 +483,8 @@ def _apply_drills(header, arrays):
             set_visible(obj, False)
     rows = np.asarray(hole_rows, dtype=np.float64).reshape(-1, 6)
     holes.set_pads(rows[:, :2], rows[:, 2:4], rows[:, 4], rows[:, 5])
+    if not board.in_snapshot:  # wires stand in the drills (a snapshot builds them at its end)
+        wires.refresh()
 
 
 def _apply_solder(header, arrays):

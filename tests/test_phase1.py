@@ -491,6 +491,27 @@ def test_selected_assembly_variant_is_read_every_poll():
     assert snapshot_from_jsonable(older).variant == ""
 
 
+def test_footprint_message_lists_every_pad_with_number_and_net():
+    """All of a footprint's pads, SMD ones too (they carry no drill, so the pads frames'
+    `drill_pads` never name them), with number and net, in the board's order; a pad
+    without a footprint is left out."""
+    from kileido_bridge.model import Pad
+    snapshot = read_snapshot(FakeBoard())
+    (record, _), = [_convert_footprint_record("f1")]
+    pads = (Pad("p2", "f1", "2", "GND", (0, 0), None, {}),  # SMD: no drill
+            Pad("p1", "f1", "1", "USB_D+", (0, 0), (800_000, 800_000), {}),
+            Pad("h1", "f1", "", "", (0, 0), (3_200_000, 3_200_000), {}),  # a mounting hole: no number, no net
+            Pad("x1", "", "1", "N", (0, 0), None, {}))
+    snapshot = type(snapshot)(**{**snapshot.__dict__, "footprints": (record,), "pads": pads})
+    (header, _), = FrameDecoder().feed(footprints_message(snapshot, 1))
+    assert header["footprints"][0]["pads"] == [["p2", "2", "GND"], ["p1", "1", "USB_D+"], ["h1", "", ""]]
+
+
+def _convert_footprint_record(uid):
+    from kileido_bridge.kicad_reader import _convert_footprint
+    return _convert_footprint(footprint(uid))
+
+
 def test_footprint_fields_and_pins_for_part_libraries():
     """The footprint's own fields and its pads' schematic pins, beside its library id
     and value: what part libraries match and read (the add-on's parts.py)."""

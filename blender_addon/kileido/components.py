@@ -23,6 +23,7 @@ _SUFFIX = re.compile(r"\.\d{3,}$")  # Blender's ".001" on a taken name
 FRAME = "frame"
 PLACEHOLDER = "placeholder"
 MODEL = "model"
+WIRE = "wire"  # a wire's conductor or jacket (wires.py): (WIRE, footprint id, pad id, piece)
 
 
 def _tagged(reference):
@@ -61,6 +62,11 @@ def part_name(reference, part, index):
     return _fit(f"{_tagged(reference)} · {part}", " (part)" + ("" if index == 0 else f" {index + 1}"))
 
 
+def wire_name(reference, number, piece):
+    """"J1 · wire 1 conductor", "J1 · wire 1 jacket": a wire's objects (wires.py)."""
+    return _fit(f"{_tagged(reference)} · wire {number or '?'}", f" {piece}")
+
+
 def _fit(name, tail=""):
     """`name` + `tail` in Blender's name length (a long model name gives way)."""
     room = NAME_BYTES - len(tail.encode())
@@ -68,11 +74,14 @@ def _fit(name, tail=""):
 
 
 def key_of(obj):
-    """(FRAME | PLACEHOLDER, footprint id) or (MODEL, footprint id, part), or None."""
+    """(FRAME | PLACEHOLDER, footprint id), (MODEL, footprint id, part) or (WIRE, footprint
+    id, pad id, piece), or None."""
     if obj.get("kls_footprint") == 1:
         return FRAME, obj.get("kls_id")
     if obj.get("kls_footprint_placeholder") == 1:
         return PLACEHOLDER, obj.get("kls_footprint_id")
+    if obj.get("kls_wire_fp_id") is not None:
+        return WIRE, obj["kls_wire_fp_id"], obj.get("kls_wire_pad"), obj.get("kls_wire_piece")
     footprint_id = obj.get("kls_model_fp_id")
     if footprint_id is None:
         return None

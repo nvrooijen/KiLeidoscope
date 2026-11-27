@@ -11,7 +11,7 @@ Only the live board picks: view-only boards are not in KiCad. With the board cut
 import bpy
 import numpy as np
 
-from . import cut, fold, poses
+from . import cut, fold, footprints, poses
 from .objects import OUTLINE, lookup, read_attribute, read_coordinates, read_edges, role
 from .state import SLOTS, board, boards, using
 
@@ -111,6 +111,11 @@ def describe(item_id):
     """"track", "via", "pad", "component" or "item", for the status bar."""
     if isinstance(item_id, list):
         return "a differential pair" if len(item_id) > 2 else "a pair's component or track"
+    found = footprints.pad(item_id)
+    if found is not None:  # "pad 3 of J1 (USB_D+)"
+        frame, number, net = found
+        name = f"pad {number}" if number else "an unnumbered pad"
+        return f"{name} of {frame.get('kls_reference', '?')} ({net or 'no net'})"
     collection = board.collection
     if collection is not None:
         for obj in tuple(collection.all_objects):

@@ -803,7 +803,8 @@ def set_color_mode(mode):
             set_surface(material, realistic, 0.2, 0.85)  # paste: metal powder in flux, matte
         if key == "solder_reflowed":
             set_surface(material, realistic, 1.0, 0.3)  # melted and set; lead-free solder is satin
-            cut.inside_as_section(material, tuple(0.75 * c for c in REFLOWED_SOLDER))
+            # its faces at a pin see-through in a cut (solder.IN_PIN): the pin's own section shows
+            cut.inside_as_section(material, tuple(0.75 * c for c in REFLOWED_SOLDER), hidden="kls_in_pin")
         if key in {"board", "board_bottom", "board_core", "board_edge", "vias", "via_rings"} or key.startswith("copper:"):
             metal = key in ("vias", "via_rings") or key.startswith("copper:")
             set_surface(material, realistic, COPPER_METALLIC if metal else 0.0,
@@ -815,6 +816,8 @@ def set_color_mode(mode):
         laminate.set_edges(board.materials[key], realistic and board.ims is None)
     # Copper in the cut plane's section: bare (a cut never has the finish), lit like the rest.
     cut.set_look(realistic, shading.srgb_to_linear(metal_color(BARE_COPPER)), COPPER_METALLIC, COPPER_ROUGHNESS)
+    from . import wires  # wires makes its materials with this module
+    wires.repaint()
 
 
 def coverlay_variant(mask, choice="AMBER"):

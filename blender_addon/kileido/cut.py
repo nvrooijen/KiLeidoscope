@@ -119,17 +119,20 @@ def _group():
 
 
 SECTION_INSIDE = "KLS section inside"
-SECTION_INSIDE_GROUP = "KLS_SectionInside_v2"
+SECTION_INSIDE_GROUP = "KLS_SectionInside_v3"
+SECTION_HIDDEN = "KLS section hidden"  # a material's attribute node feeding the group's "Hidden"
 
 
 def _inside_group():
-    """Back faces in a flat colour while the cut is on (`push` sets its "Enabled")."""
+    """Back faces in a flat colour while the cut is on (`push` sets its "Enabled"), and the
+    faces "Hidden" marks see-through then (a solder joint's faces inside the pin)."""
     group = bpy.data.node_groups.get(SECTION_INSIDE_GROUP)
     if group is not None:
         return group
     group = bpy.data.node_groups.new(SECTION_INSIDE_GROUP, "ShaderNodeTree")
     group.interface.new_socket(name="Shader", in_out="INPUT", socket_type="NodeSocketShader")
     group.interface.new_socket(name="Color", in_out="INPUT", socket_type="NodeSocketColor")
+    group.interface.new_socket(name="Hidden", in_out="INPUT", socket_type="NodeSocketFloat")
     group.interface.new_socket(name="Shader", in_out="OUTPUT", socket_type="NodeSocketShader")
     tree_nodes, links = group.nodes, group.links
     source, sink = tree_nodes.new("NodeGroupInput"), tree_nodes.new("NodeGroupOutput")
@@ -146,16 +149,26 @@ def _inside_group():
     links.new(inside.outputs[0], mix.inputs[0])
     links.new(source.outputs["Shader"], mix.inputs[1])
     links.new(flat.outputs[0], mix.inputs[2])
-    links.new(mix.outputs[0], sink.inputs["Shader"])
+    hidden = tree_nodes.new("ShaderNodeMath")
+    hidden.operation = "MULTIPLY"
+    links.new(source.outputs["Hidden"], hidden.inputs[0])
+    links.new(switch.outputs[0], hidden.inputs[1])
+    gone = tree_nodes.new("ShaderNodeMixShader")
+    links.new(hidden.outputs[0], gone.inputs[0])
+    links.new(mix.outputs[0], gone.inputs[1])
+    links.new(tree_nodes.new("ShaderNodeBsdfTransparent").outputs[0], gone.inputs[2])
+    links.new(gone.outputs[0], sink.inputs["Shader"])
     return group
 
 
-def inside_as_section(material, srgb):
+def inside_as_section(material, srgb, hidden=None):
     """A closed solid's inside drawn flat in `srgb` while the cut is on: the plane opens a
     reflowed solder joint (a through-hole barrel), and its back faces then read as the cut
-    face; off, they shade as usual (seen through a hidden board, say). In a group, as
-    `materials.set_surface` routes into the first mix shader it finds; after it, as it links
-    the surface straight to the first stage again."""
+    face; off, they shade as usual (seen through a hidden board, say). `hidden`: a face
+    attribute whose faces are see-through while the cut is on (a joint's faces inside the
+    pin, which would cross the pin's own section). In a group, as `materials.set_surface`
+    routes into the first mix shader it finds; after it, as it links the surface straight
+    to the first stage again."""
     tree = material.node_tree
     node = tree.nodes.get(SECTION_INSIDE)
     if node is None:
@@ -163,6 +176,12 @@ def inside_as_section(material, srgb):
         node.name = SECTION_INSIDE
     node.node_tree = _inside_group()
     node.inputs["Color"].default_value = (*shading.srgb_to_linear(srgb), 1.0)
+    if hidden is not None:
+        attribute = tree.nodes.get(SECTION_HIDDEN) or tree.nodes.new("ShaderNodeAttribute")
+        attribute.name = SECTION_HIDDEN
+        attribute.attribute_type = "GEOMETRY"
+        attribute.attribute_name = hidden
+        tree.links.new(attribute.outputs["Fac"], node.inputs["Hidden"])
     into = focus.surface_input(material)
     source = into.links[0].from_socket if into.is_linked else None
     if source is not None and source.node != node:

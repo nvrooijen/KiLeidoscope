@@ -543,6 +543,13 @@ def main():
         ring = np.array([tuple(v.co) for v, i in zip(pads.data.vertices, item) if i == index])
         assert picked(*ring[:, :2].mean(axis=0)) == smd["id"]
         assert picked(0.5, 0.5) is None  # off the board
+        # Every pad, SMD ones too, is known by its footprint, number and net (wires need them)
+        owner = components.find(components.FRAME, smd["footprint_id"])
+        assert footprints.pad(smd["id"]) == (owner, smd["number"], smd["net"])
+        assert owner["kls_pads"].to_dict() == {pad["id"]: [pad["number"], pad["net"]] for pad in snapshot["pads"]
+                                               if pad["footprint_id"] == smd["footprint_id"]}
+        assert pick.describe(smd["id"]) == f"pad {smd['number']} of {owner['kls_reference']} ({smd['net']})"
+        assert footprints.pad(f_tracks["kls_ids"][0]) is None  # a track is no pad
 
         # Focus mode: with a selection, everything but the highlights fades.
         amount = bpy.data.node_groups[focus.GROUP].nodes["Amount"].outputs[0]
