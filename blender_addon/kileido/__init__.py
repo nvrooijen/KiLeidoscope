@@ -236,6 +236,7 @@ class KILEIDO_OT_pick(bpy.types.Operator):
             _pick_board(context.scene, slot)
             with using(slot):  # a part is selected in Blender too: the Outliner and view keys find it
                 part = pick.select_part(context, item, hit, self.extend)
+                wires.note_click(item)  # a pad: the Wires column offers it a wire
             if not live.linked():
                 self.report({"INFO"}, f"KiLeidoscope: {part['kls_reference']} selected; this board is not connected "
                                       "to KiCad" if part is not None else
@@ -1090,6 +1091,7 @@ def _draw_wires(layout, scene):
     wire with a pair Twists per cm (greyed while they do not twist, with why: wires.twist_note),
     and length."""
     layout.label(text="Wires")
+    _draw_clicked_pad(layout)
     rows = wires.listing() if board.loaded else []
     if not rows:
         _draw_wrapped(layout.box(), "No wires on this board. KiCad's wire footprints (Connector_Wire, SolderWire) "
@@ -1097,7 +1099,13 @@ def _draw_wires(layout, scene):
         return
     for label, item in rows:
         box = layout.box()
-        box.label(text=label)
+        if item.added:  # a wire added to a clicked pad: it can go again
+            head = box.row(align=True)
+            head.label(text=label)
+            button = head.operator(wires.KILEIDO_OT_wire_remove.bl_idname, text="", icon="X", emboss=False)
+            button.footprint_id, button.pad_id = item.footprint_id, item.pad_id
+        else:
+            box.label(text=label)
         column = box.column(align=True)
         for name, text in (("gauge", "Gauge"), ("insulation", "Insulation"), ("finish", "Finish"),
                            ("conductor", "Conductor"), ("colour", "Colour"), ("direction", "Direction"),
@@ -1114,6 +1122,24 @@ def _draw_wires(layout, scene):
         note = wires.twist_note(item)
         if note:
             _draw_wrapped(box, note, margin=COLUMN_WRAP_MARGIN_PX)
+
+
+def _draw_clicked_pad(layout):
+    """The Wires column's first box: the pad last clicked on this board, with Add a wire, or
+    why it takes none (wires.offer); before a click, how to add one."""
+    found = wires.clicked() if board.loaded else None
+    box = layout.box()
+    if found is None:
+        _draw_wrapped(box, "Click an empty plated pad (a DNP part's, or one without a part) to add a wire to it",
+                      margin=COLUMN_WRAP_MARGIN_PX)
+        return
+    label, footprint_id, pad_id, why = found
+    box.label(text=f"Clicked: {label}")
+    if why:
+        _draw_wrapped(box, why, margin=COLUMN_WRAP_MARGIN_PX)
+        return
+    button = box.operator(wires.KILEIDO_OT_wire_add.bl_idname, text="Add a wire", icon="ADD")
+    button.footprint_id, button.pad_id = footprint_id, pad_id
 
 
 def _boards_state():

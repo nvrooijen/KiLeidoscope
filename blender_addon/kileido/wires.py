@@ -8,6 +8,10 @@ KiCad's footprint descriptions give) towards the footprint's +Y in KiCad, and ru
 board. Its colour comes from the pad's net: ground and nets ending in "-" black, supplies
 and nets ending in "+" red, others the next colour of a fixed sequence.
 
+Any other plated through-hole pad with nothing in its hole (a DNP part's, one without a
+part) takes a wire when clicked and added in the Wires column (`note_click`, `offer`, `add`):
+the largest of KiCad's own wires its drill takes, heading away from its footprint's origin.
+
 Direction turns a wire from the footprint's way (`_lead`): a plain through wire about its
 hole's axis, a strain relief's or flat wire's past its fixed way, in a level bend.
 
@@ -53,6 +57,8 @@ WIRE_PAD = re.compile(r"^SolderWirePad_1x01_SMD_(?P<w>[\d.]+)x(?P<l>[\d.]+)mm$")
 KICAD_WIRES = ((0.4, 1.0), (0.5, 1.5), (0.65, 1.7), (0.9, 2.1), (1.25, 2.3), (1.4, 2.7), (1.7, 3.0), (2.0, 3.9),
                (2.4, 3.6), (3.0, 6.0), (3.5, 7.0))
 PAD_FILL = 0.5  # a wire pad's wire: the largest of KICAD_WIRES whose conductor is at most this much of its width
+DRILL_CLEAR_M = 0.2e-3  # a clicked pad's wire: its conductor this much narrower than the drill at least
+                        # (KiCad's own wire footprints: 0.2 to 0.35 mm; 0.9 mm in a 1.15 mm drill)
 FOOTPRINT, PAD, PIECE, KEY = solder.WIRE_FOOTPRINT, "kls_wire_pad", "kls_wire_piece", solder.WIRE_KEY
 FLAT = solder.WIRE_FLAT  # on a flat wire's objects: its pad takes a hand-soldered joint
 FLAT_FILM_M = 20e-6  # solder under a flat wire's conductor, on the pad
@@ -254,7 +260,8 @@ def awg_diameter(gauge):
     return 0.127e-3 * 92.0 ** ((36 - gauge) / 39)
 
 
-GAUGE_ITEMS = (("FOOTPRINT", "Footprint", "The wire KiCad's footprint gives: from its name, or its pad's width", 0),
+GAUGE_ITEMS = (("FOOTPRINT", "Footprint", "The wire the footprint gives: from its name, its pad's width, or a "
+                                           "clicked pad's drill", 0),
                *((f"AWG{gauge}", f"{gauge} AWG · {math.pi / 4 * (awg_diameter(gauge) * 1e3) ** 2:.2f} mm²",
                   f"{gauge} AWG: a {awg_diameter(gauge) * 1e3:.2f} mm conductor, in the insulation chosen below",
                   gauge) for gauge in AWG_GAUGES))
@@ -307,6 +314,7 @@ class KILEIDO_PG_wire(bpy.types.PropertyGroup):
                     "relief's or flat wire's turns on the level past its holes or pad. A twisted pair's wires "
                     "take one direction",
         update=_shared_changed)
+    added: bpy.props.BoolProperty(default=False)  # a wire added to a clicked pad (`add`), not a wire footprint's
     twist_partner: StringProperty(default=AUTO)  # Twist with's choice: AUTO, NONE or "footprint id/pad id"
     twist_with: bpy.props.EnumProperty(
         name="Twist with", items=_twist_items, get=_twist_get, set=_twist_set,
@@ -318,9 +326,6 @@ class KILEIDO_PG_wire(bpy.types.PropertyGroup):
         description="Full turns of the pair per cm along it, one setting for both wires. A turn stays at least "
                     "π jacket outsides long: tighter, the wires would cut into each other",
         update=_shared_changed)
-
-
-CLASSES = (KILEIDO_PG_wire,)
 
 
 def _board_key():
@@ -360,6 +365,143 @@ def has_wires():
     """Any wire on this board (the Wires tab lit)."""
     return board.collection is not None and any(obj.get(FOOTPRINT) is not None
                                                 for obj in board.collection.all_objects)
+
+
+# A wire added by hand: the user clicks a pad (pick.py: `note_click`), and the Wires column
+# offers it a wire when it can take one (`offer`)
+_clicked = {}  # the pad last clicked: {"board": its board's key, "pad": its KiCad id}
+
+
+def note_click(item_id):
+    """A click picked KiCad item `item_id` on the board in use: a pad is kept for the Wires
+    column (`clicked`); anything else forgets the last one."""
+    from . import footprints  # (it imports this module where it builds wires)
+    found = footprints.pad(item_id) if isinstance(item_id, str) else None
+    _clicked.clear()
+    if found is not None:
+        _clicked.update(board=_board_key(), pad=item_id)
+
+
+def clicked():
+    """The pad last clicked on this board: (its label, its footprint's id, its id, why it can
+    take no wire or None), or None."""
+    from . import footprints
+    found = footprints.pad(_clicked.get("pad")) if _clicked.get("board") == _board_key() else None
+    if found is None:
+        return None
+    frame, number, net = found
+    label = f"{frame.get('kls_reference', '?')} pad {number or '?'} · {net or 'no net'}"
+    return label, frame["kls_id"], _clicked["pad"], offer(frame, _clicked["pad"])
+
+
+def _drill(pad_id):
+    """A pad's plated drill, or None (an SMD pad, a hole that is not plated)."""
+    obj = lookup(owned_name(f"KLS F.Cu drill {pad_id}"))
+    return obj if obj is not None and obj.get("kls_plated") and len(obj.data.vertices) else None
+
+
+def _fitted(frame):
+    """The footprint's part is on the board: a model KiCad shows, not DNP."""
+    flags = list(frame.get("kls_model_visible", ()))
+    return frame.get("kls_dnp") != 1 and bool(frame.get("kls_model_paths")) and (not flags or any(flags))
+
+
+def offer(frame, pad_id):
+    """Why the pad (`pad_id`, on footprint `frame`) can take no wire added by hand, or None
+    when it can: a plated through-hole pad with nothing in its hole (its part not fitted:
+    DNP, or no part)."""
+    reference = frame.get("kls_reference", "?")
+    if wire_spec(frame) or pad_spec(frame):
+        return f"{reference} is a KiCad wire footprint: each of its pads has its wire"
+    item = setting(frame["kls_id"], pad_id)
+    if item is not None and item.added:
+        return "It has a wire (below)"
+    if lookup(owned_name(f"KLS F.Cu drill {pad_id}")) is None:
+        return "Only plated through-hole pads take a wire so far"
+    if _drill(pad_id) is None:
+        return "Its hole is not plated"
+    if _fitted(frame):
+        return f"{reference}'s part is fitted: its pin is in the hole (a DNP part's pads take wires)"
+    return None
+
+
+def drill_spec(drill):
+    """A clicked pad's wire (conductor diameter, jacket outside; m): the largest of KiCad's
+    own wires (KICAD_WIRES) whose conductor is at least DRILL_CLEAR_M narrower than the drill,
+    else the smallest."""
+    room = min(drill["kls_drill_size"]) - DRILL_CLEAR_M
+    fitting = [wire for wire in KICAD_WIRES if wire[0] * 1e-3 <= room + 1e-9] or KICAD_WIRES[:1]
+    return fitting[-1][0] * 1e-3, fitting[-1][1] * 1e-3
+
+
+def add(footprint_id, pad_id):
+    """Give a clicked pad a wire (`offer`): its settings marked added, heading away from its
+    footprint's origin (along the footprint's way when the pad is on it), then the wires
+    again. Its settings, or None when the pad can take none. (Settings held from before an
+    add or `remove` may point at moved memory: find them again with `setting`.)"""
+    from . import footprints
+    found = footprints.pad(pad_id)
+    if found is None or found[0]["kls_id"] != footprint_id or offer(found[0], pad_id) is not None:
+        return None
+    frame = found[0]
+    item = setting(footprint_id, pad_id, create=True)
+    local = frame.matrix_basis.inverted() @ _drill(pad_id).location
+    away = math.hypot(local.x, local.y)
+    # Direction turns the frame's -Y (KiCad's +Y) to (sin, -cos): away from the origin
+    item["direction"] = round(math.atan2(local.x, -local.y), 6) if away > ALIGN_M else 0.0  # (no update)
+    item.added = True
+    _length_changed(item, None)
+    return setting(footprint_id, pad_id)  # found again: adding to Scene.kileido_wires may move its items
+
+
+def remove(footprint_id, pad_id):
+    """Take a wire added by hand off its pad: its settings go (a wire chosen to twist with it
+    back to Automatic), then the wires again."""
+    items = getattr(bpy.context.scene, "kileido_wires", None)
+    item = setting(footprint_id, pad_id)
+    if items is None or item is None or not item.added:
+        return
+    partner = _find(item, item.twist_partner)
+    if partner is not None and partner.twist_partner == _wire_id(item):
+        partner.twist_partner = AUTO
+    key = (item.board, item.footprint_id, item.pad_id)
+    items.remove(next(index for index, other in enumerate(items)
+                      if (other.board, other.footprint_id, other.pad_id) == key))
+    for _ in each_loaded():
+        refresh()
+
+
+class KILEIDO_OT_wire_add(bpy.types.Operator):
+    bl_idname = "kileido.wire_add"
+    bl_label = "Add a wire"
+    bl_description = "Solder a wire into this pad: sized to its drill, heading away from its footprint"
+    bl_options = {"REGISTER", "UNDO"}
+
+    footprint_id: StringProperty()
+    pad_id: StringProperty()
+
+    def execute(self, context):
+        if add(self.footprint_id, self.pad_id) is None:
+            self.report({"WARNING"}, "KiLeidoscope: this pad cannot take a wire")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class KILEIDO_OT_wire_remove(bpy.types.Operator):
+    bl_idname = "kileido.wire_remove"
+    bl_label = "Remove the wire"
+    bl_description = "Take this wire off its pad, and its settings with it"
+    bl_options = {"REGISTER", "UNDO"}
+
+    footprint_id: StringProperty()
+    pad_id: StringProperty()
+
+    def execute(self, context):
+        remove(self.footprint_id, self.pad_id)
+        return {"FINISHED"}
+
+
+CLASSES = (KILEIDO_PG_wire, KILEIDO_OT_wire_add, KILEIDO_OT_wire_remove)
 
 
 def wire_spec(frame):
@@ -425,44 +567,56 @@ def refresh():
             (drills if obj.get("kls_plated") else holes)[obj.get("kls_id")] = obj
     outlines = {}  # copper layer -> {pad id: its outline}, read once
     wanted, changed, sequence, jobs = set(), False, 0, []  # jobs: each wire, built once its pair is known
-    for frame in frames:
+    # What to wire, in turn: each wire footprint's pads, then pads given a wire by hand (`add`) in
+    # the order they were (a net's colour from SEQUENCE: an added wire never recolours another)
+    work = [(frame, sorted(frame["kls_pads"], key=lambda pad: _number_order(frame["kls_pads"][pad][0])))
+            for frame in frames if (wire_spec(frame) or pad_spec(frame)) and frame.get("kls_pads") is not None]
+    by_id = {frame["kls_id"]: frame for frame in frames}
+    for item in getattr(bpy.context.scene, "kileido_wires", ()):
+        frame = by_id.get(item.footprint_id) if item.added and item.board == _board_key() else None
+        if frame is not None and not (wire_spec(frame) or pad_spec(frame)) and item.pad_id in frame.get("kls_pads", {}):
+            work.append((frame, [item.pad_id]))
+    wired = set()  # wire footprints with a wire: no missing-model box (a clicked pad's footprint keeps its own)
+    for frame, pad_ids in work:
         through, flat = wire_spec(frame), pad_spec(frame)
-        pads = frame.get("kls_pads")
-        wired = False
-        if (through or flat) and pads is not None:
-            to_frame = frame.matrix_basis.inverted()  # frames, drills and copper all hang from the board's root
-            layer = "B.Cu" if frame.get("kls_side") == "bottom" else "F.Cu"
-            for pad_id, (number, net) in sorted(pads.items(), key=lambda item: _number_order(item[1][0])):
-                if through:
-                    drill = drills.get(pad_id)
-                    if drill is None:
-                        continue
-                    local = to_frame @ Vector(drill.location)
-                    reliefs = _reliefs(local, pads, holes, to_frame) if through[2] else ()
-                    shape = ("through", round(local.x, 9), round(local.y, 9), round(board.thickness_m, 9), reliefs)
-                    size, route = through[:2], _route_length(board.thickness_m, through[1], reliefs)
-                else:
-                    if layer not in outlines:
-                        outlines[layer] = _outlines(layer)
-                    outline = outlines[layer].get(pad_id)
-                    if outline is None:
-                        continue
-                    ring, matrix = outline
-                    local = np.array([tuple(to_frame @ (matrix @ Vector((x, y, 0.0)))) for x, y in ring])
-                    shape = ("flat", round(float(local[:, 0].mean()), 9), round(float(local[:, 1].max()), 9),
-                             round(float(local[:, 1].min()), 9))
-                    size, route = flat, _ramp_length(*flat)
-                choice = _choices(frame, pad_id, str(net), sequence, size, route)
-                if through and choice["strands"] is not None:  # how far up the solder wicks
-                    if layer not in outlines:
-                        outlines[layer] = _outlines(layer)
-                    choice["wick"] = _wick(outlines[layer].get(pad_id), drill, choice["diameter"])
-                sequence += choice.pop("sequenced")
-                jobs.append((frame, pad_id, str(number), str(net), shape, choice))
-                wanted.update(((frame["kls_id"], pad_id, CONDUCTOR), (frame["kls_id"], pad_id, JACKET)))
-                wired = True
-        if wired != (frame.get(WIRED) == 1):
-            frame[WIRED] = int(wired)
+        pads = frame["kls_pads"]
+        to_frame = frame.matrix_basis.inverted()  # frames, drills and copper all hang from the board's root
+        layer = "B.Cu" if frame.get("kls_side") == "bottom" else "F.Cu"
+        for pad_id in pad_ids:
+            number, net = pads[pad_id]
+            if not flat:  # a wire footprint's through-hole pad, or a clicked one
+                drill = drills.get(pad_id)
+                if drill is None:
+                    continue
+                local = to_frame @ Vector(drill.location)
+                reliefs = _reliefs(local, pads, holes, to_frame) if through and through[2] else ()
+                shape = ("through", round(local.x, 9), round(local.y, 9), round(board.thickness_m, 9), reliefs)
+                size = through[:2] if through else drill_spec(drill)
+                route = _route_length(board.thickness_m, size[1], reliefs)
+            else:
+                if layer not in outlines:
+                    outlines[layer] = _outlines(layer)
+                outline = outlines[layer].get(pad_id)
+                if outline is None:
+                    continue
+                ring, matrix = outline
+                local = np.array([tuple(to_frame @ (matrix @ Vector((x, y, 0.0)))) for x, y in ring])
+                shape = ("flat", round(float(local[:, 0].mean()), 9), round(float(local[:, 1].max()), 9),
+                         round(float(local[:, 1].min()), 9))
+                size, route = flat, _ramp_length(*flat)
+            choice = _choices(frame, pad_id, str(net), sequence, size, route)
+            if shape[0] == "through" and choice["strands"] is not None:  # how far up the solder wicks
+                if layer not in outlines:
+                    outlines[layer] = _outlines(layer)
+                choice["wick"] = _wick(outlines[layer].get(pad_id), drill, choice["diameter"])
+            sequence += choice.pop("sequenced")
+            jobs.append((frame, pad_id, str(number), str(net), shape, choice))
+            wanted.update(((frame["kls_id"], pad_id, CONDUCTOR), (frame["kls_id"], pad_id, JACKET)))
+            if through or flat:
+                wired.add(frame["kls_id"])
+    for frame in frames:
+        if (frame["kls_id"] in wired) != (frame.get(WIRED) == 1):
+            frame[WIRED] = int(frame["kls_id"] in wired)
             box = components.find(components.PLACEHOLDER, frame["kls_id"])
             if box is not None:
                 set_visible(box, models.placeholder_visible(frame, frame["kls_id"]))
