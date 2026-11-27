@@ -74,7 +74,7 @@ def model(name, attaches, group):
         collection.objects.link(stub)
         if core in attaches:
             attach = bpy.data.objects.new(f"{name} attach {core}", None)
-            attach.location = (x, -STUB, 0.0)
+            attach.location = (x, 0.0, 0.0)  # (at the mouth: its wire runs on through the cable from there)
             attach[wire_libraries.ATTACH] = core
             collection.objects.link(attach)
     material = bpy.data.materials.new(f"{name} PVC")
@@ -201,19 +201,22 @@ def main():
     # lies on its wire's side: J1's pads side by side across, so its +Z up or down
     ahead = place[:3, 1]
     assert abs(float(ahead[2])) < 1e-6 and abs(abs(float(place[2, 2])) - 1.0) < 1e-6, place[:3, :3]
-    # each wire the cable's core size, running into its core's attach point and on along +Y there
+    # each wire the cable's core size, through its core's attach point at the mouth and on through
+    # the cable along +Y, one tube, to just short of its far end (the board wires are its cores)
     for core, number in ((1, "1"), (2, "2")):
         jacket = found[("J1", number, "jacket")][0]
         assert math.isclose(across(jacket), CORE, rel_tol=0.02), (number, across(jacket))
         line = centres(jacket)
-        attach = place @ np.array(((core - 1.5) * PITCH, -STUB, 0.0, 1.0))
-        assert np.allclose(line[-1], attach[:3], atol=1e-6), (number, line[-1], attach[:3])
+        attach = place @ np.array(((core - 1.5) * PITCH, 0.0, 0.0, 1.0))
+        assert np.linalg.norm(line - attach[:3], axis=1).min() < 1e-6, (number, attach[:3])
+        far = attach[:3] + ahead * (LENGTH - wires.CORE_SHORT_M)
+        assert np.allclose(line[-1], far, atol=1e-6), (number, line[-1], far)
         last = (line[-1] - line[-2]) / np.linalg.norm(line[-1] - line[-2])
         assert float(last @ ahead) > 0.999, (number, last, ahead)
-        # its conductor through the attach point and on wire_paths.STUB_M past it (its cut end shows)
+        # its conductor through the attach point, on wire_paths.STUB_M past the jacket's end (its cut end)
         conductor = centres(found[("J1", number, "conductor")][0])
         assert np.linalg.norm(conductor - attach[:3], axis=1).min() < 1e-6, (number, conductor[-2:], attach[:3])
-        assert math.isclose(np.linalg.norm(conductor[-1] - attach[:3]), wire_paths.STUB_M, rel_tol=0.01)
+        assert math.isclose(np.linalg.norm(conductor[-1] - far), wire_paths.STUB_M, rel_tol=0.01)
     # the two wires never through each other on their way in (they touch at the mouth)
     first, second = (centres(found[("J1", number, "jacket")][0]) for number in "12")
     apart = np.linalg.norm(first[:, None, :] - second[None, :, :], axis=2).min()

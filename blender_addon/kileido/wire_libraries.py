@@ -36,11 +36,13 @@ And cables (API_VERSION 3): a cable model the board's wires connect into, listed
 the board), its +Z up from the board (KiLeidoscope turns it about its +Y so each core's
 attach point lies on its wire's side, no wires crossing: a cable whose cores lie side by
 side may show upside down). In it, an Empty for each core with the custom property
-ATTACH ("kls_wire_attach") its number (1, 2, ...): where that core's board wire joins it,
-coming in along the Empty's -Y and running on along its +Y. Best where the model hides the
-joint (just inside a solid sheath, say): the board wire is the core out of the cable, and its
-tube and a core of the model's own never meet ring for ring. KiLeidoscope sets on the placed
-objects, for a material or Geometry Nodes to read:
+ATTACH ("kls_wire_attach") its number (1, 2, ...): where that core's board wire comes in,
+along the Empty's -Y. Since API_VERSION 6 the board wires are the cable's cores: each runs on
+through the cable along its Path (or straight on), one tube end to end, at its attach point's
+place across the cable (a twisted pair's two round their middle at their "lay"), to just short
+of its far end: put the attach points at the mouth, and give the model no cores of its own
+(a sheath, a ribbon's web, print). KiLeidoscope sets on the placed objects, for a material or
+Geometry Nodes to read:
 - CORE ("kls_wire_core") objects: their core's wire's colour, the object attribute
   COLOUR_ATTRIBUTE (linear RGBA): the core's insulation takes the board wire's colour;
 - a Geometry Nodes modifier input named "Length" (any object): the cable's length (m), so
@@ -98,7 +100,8 @@ Another add-on reaches this module without knowing how KiLeidoscope was loaded:
 
 For other add-ons, public and kept stable: `add_library`, `has_library`, `remove_library`,
 `refresh_all`, INDEX, COLOUR_ATTRIBUTE, UV_MAP and API_VERSION, and the index's keys above
-(API_VERSION 1: looks; 2: ends; 3: cables; 4: a cable's Path, along items; 5: housings).
+(API_VERSION 1: looks; 2: ends; 3: cables; 4: a cable's Path, along items; 5: housings; 6: a cable's
+cores are its board wires, run on through it).
 Versions only add: what is here stays, and API_VERSION counts what was added.
 """
 
@@ -112,7 +115,7 @@ import bpy
 
 from . import focus, settings, state
 
-API_VERSION = 5  # 1: looks; 2: end items; 3: cables; 4: a cable's Path, along items; 5: housings
+API_VERSION = 6  # 1: looks; 2: ends; 3: cables; 4: Path, along items; 5: housings; 6: cores run through
 MODULE_ALIAS = "kileidoscope_wires"  # the name other add-ons look this module up by
 INDEX = "kls_wire_index"  # a library .blend's index: a text datablock of JSON
 COLOUR_ATTRIBUTE = "kls_wire_colour"  # on a wire's objects: its jacket colour (linear RGBA), for a look to read

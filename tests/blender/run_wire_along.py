@@ -175,6 +175,8 @@ def main():
     one.cable = CABLE
     route = wire_paths.find(one.footprint_id, one.pad_id, wire_paths.ROUTE)
     assert route.get(wire_paths.MOUTH) is not None  # (from the start: its first drag moves the mouth)
+    # its first core's Length places it; the second's places nothing (the Wires column shows it fixed)
+    assert wires.length_fixed(setting("J1", "1")) is None and wires.length_fixed(setting("J1", "2"))
     way_in = wire_paths.find(one.footprint_id, one.pad_id)  # (its first core's own path, into the model)
     assert route is not None and way_in is not None and way_in != route and not way_in.get(wire_paths.PARKED)
     sheath = next(obj for obj in pieces()[("J1", "1", wires.MODEL)] if obj.modifiers)
@@ -211,6 +213,7 @@ def main():
     end_after = np.array(way_in.data.splines[0].bezier_points[-1].co)
     assert np.allclose(end_after - end_before, np.array(shift), atol=1e-6), (end_after - end_before, shift)
     assert abs(setting("J1", "1").length_mm - length_before) > 0.5, (length_before, setting("J1", "1").length_mm)
+    assert "curve" in wires.length_fixed(setting("J1", "1"))  # (dragged: the curve places it, not Length)
     # open in Edit Mode, a path is left as it is (writing it there can crash Blender); out of it,
     # Cable length typed meanwhile takes effect
     for obj in bpy.context.selected_objects:

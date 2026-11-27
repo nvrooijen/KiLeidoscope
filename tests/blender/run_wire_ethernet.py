@@ -29,7 +29,7 @@ FIXTURE = ROOT / "tests" / "fixtures" / "wire_test.kicad_dump.json"
 LIBRARY = "Test network cables"
 CABLE = f"addon:{LIBRARY}|2-pair test"
 OUTSIDE = 0.95e-3
-ACROSS = (-1.48e-3, -0.52e-3, 0.52e-3, 1.48e-3)  # the attach points across the mouth, 1 mm inside it
+ACROSS = (-1.48e-3, -0.52e-3, 0.52e-3, 1.48e-3)  # the attach points across the mouth
 
 
 def tube(name, radius, start, end, sides=16):
@@ -53,7 +53,7 @@ def make_library(path):
         inside[wire_libraries.CORE] = core
         model.objects.link(inside)
         attach = bpy.data.objects.new(f"attach {core}", None)
-        attach.location = (x, 1e-3, 0.0)
+        attach.location = (x, 0.0, 0.0)  # (at the mouth: its wire runs on through the cable from there)
         attach[wire_libraries.ATTACH] = core
         model.objects.link(attach)
     index = bpy.data.texts.new(wire_libraries.INDEX)
@@ -140,18 +140,24 @@ def main():
     for reference in ("J7", "J8"):
         item = setting(reference)
         assert wires.last_pair(item.footprint_id, item.pad_id) is None, reference
-    # each core runs into its own attach point (world space), on along the cable's +Y
+    # each core through its own attach point at the mouth (world space), then on through the
+    # cable to just short of its far end, twisting round its pair's middle there
     bpy.context.view_layer.update()
     sheath = next(obj for obj in found[("J7", "1", wires.MODEL)] if obj.type == "MESH"
                   and obj.get(wire_libraries.CORE) is None)
     place = np.array(sheath.matrix_world)
+    ahead = place[:3, 1] / np.linalg.norm(place[:3, 1])
+    length = setting("J7").cable_length_mm * 1e-3 if setting("J7").cable_length_mm > 0 else 0.1  # (its own: 100 mm)
     lines = []
-    for core, x in zip(order, ACROSS):
+    for index, (core, x) in enumerate(zip(order, ACROSS)):
         line = centres(found[(*core, "jacket")][0])
-        attach = place @ np.array((x, 1e-3, 0.0, 1.0))
-        assert np.allclose(line[-1], attach[:3], atol=1e-6), (core, line[-1], attach[:3])
-        last = (line[-1] - line[-2]) / np.linalg.norm(line[-1] - line[-2])
-        assert float(last @ (place[:3, 1] / np.linalg.norm(place[:3, 1]))) > 0.999, core
+        attach = place @ np.array((x, 0.0, 0.0, 1.0))
+        assert np.linalg.norm(line - attach[:3], axis=1).min() < 1e-6, (core, attach[:3])
+        assert math.isclose(float((line[-1] - place[:3, 3]) @ ahead), length - wires.CORE_SHORT_M, rel_tol=1e-3), core
+        middle = place @ np.array((0.5 * (ACROSS[index - index % 2] + ACROSS[index - index % 2 + 1]), 0.0, 0.0, 1.0))
+        inside = line[(line - place[:3, 3]) @ ahead > 1e-3]  # (in the cable: round its pair's middle)
+        off = (inside - middle[:3]) - np.outer((inside - middle[:3]) @ ahead, ahead)
+        assert np.allclose(np.linalg.norm(off, axis=1), 0.48e-3, atol=2e-5), (core, np.linalg.norm(off, axis=1).max())
         lines.append(line)
     # J8's wires head J7's way (its first core's Direction): the same way off the board
     heads = [line[-1] - line[0] for line in lines]

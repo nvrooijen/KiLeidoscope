@@ -76,7 +76,8 @@ HOUSING = "housing"  # a plugged housing's placed objects (wire_libraries housin
 PLUG = "kls_wire_plug"  # on a wire's conductor and jacket: it starts at a plugged housing's contact (no joint)
 PLUG_FAN_MM = 5.0  # a plugged housing's wires into their cable: this far past their bend (Length, to start with)
 CABLE_STEPS = 32  # points along a cable core's way from its straight into its model's attach point
-CORE_STRAIGHT_M = 2e-3  # a cable core's way in ends this straight: it enters its model's core on its axis
+CORE_STRAIGHT_M = 2e-3  # a cable core's way in ends this straight: it enters the cable on its axis
+CORE_SHORT_M = 0.2e-3  # a cable's core ends this short of the cable's far end (inside a sheath's rounded end)
 END_SOURCE = "kls_wire_end_source"  # on an end item's placed object: the collection it was copied from
 JACKET_ROLE = "jacket"  # a role the solder reads as body, never as metal (solder._metal_tree)
 VERSION = 5  # of the geometry below: a change builds every wire again (5: a look's UV map and colour)
@@ -416,6 +417,14 @@ def cable_note(item):
 
 
 _cabled = {}  # board key -> {(footprint id, pad id)}: wires running into a cable model, as last built
+_length_fixed = {}  # board key -> {(footprint id, pad id): why}: a cable's wires whose Length places nothing
+
+
+def length_fixed(item):
+    """Why a wire's Length changes nothing now, or None: a cable's core but its first (the
+    first core's Length places the cable), or the first once the cable's curve was dragged (the
+    cable starts where its curve starts). The Wires column shows it, not to be changed."""
+    return _length_fixed.get(_board_key(), {}).get((item.footprint_id, item.pad_id))
 
 
 def cabled(item):
@@ -453,6 +462,8 @@ def _cable_up(jobs):
     cores_of.clear()
     cabled_now = _cabled.setdefault(_board_key(), set())
     cabled_now.clear()
+    length_fixed_now = _length_fixed.setdefault(_board_key(), {})
+    length_fixed_now.clear()
     by_footprint = {}
     for index, job in enumerate(jobs):
         by_footprint.setdefault(job[0]["kls_id"], []).append(index)
@@ -559,15 +570,29 @@ def _cable_up(jobs):
                 pairs[one - 1], pairs[two - 1] = (two - 1, turns), (one - 1, turns)
         bows = _bows(ends, [joint[:3, 3] for joint in joints], model,
                      [jobs[index][5]["outside"] for index in indices], pairs)
+        places = {}  # core -> (across, up of its axis; round it; phase; turns a metre): at the mouth, the model's
+        for core in range(len(indices)):
+            x, z = (float(value) for value in attach[core + 1][[0, 2], 3])
+            other, turns = pairs.get(core, (None, 0.0))
+            if other is None:
+                places[core] = (x, z, 0.0, 0.0, 0.0)
+                continue
+            ox, oz = (float(value) for value in attach[other + 1][[0, 2], 3])
+            ax, az = 0.5 * (x + ox), 0.5 * (z + oz)
+            places[core] = (ax, az, math.hypot(x - ax, z - az), math.atan2(z - az, x - ax), turns)
+        owner_pad = jobs[indices[0]][1]
         for core, (index, move) in enumerate(zip(indices, into)):
             footprint_id, pad_id, choice = jobs[index][0]["kls_id"], jobs[index][1], jobs[index][5]
             joint = np.linalg.solve(move, joints[core])  # in its own footprint's frame
             toward = joint[:3, 1] / np.linalg.norm(joint[:3, 1])
+            lift = np.linalg.solve(move[:3, :3], model[:3, 2])  # the cable's up, in its own frame
             choice["cable"] = {"core": core, "to": [round(float(value), 9) for value in joint[:3, 3]],
-                               "toward": [round(float(value), 9) for value in toward]}
+                               "toward": [round(float(value), 9) for value in toward],
+                               "up": [round(float(value), 9) for value in lift],
+                               # on through the cable, along its path (on its first core's wire), at its place
+                               "owner": [owner, owner_pad], "place": [round(value, 9) for value in places[core]]}
             if bows[core]:  # passing another core on the way in: over or under it
-                lift = np.linalg.solve(move[:3, :3], model[:3, 2])  # the cable's up, in its own frame
-                choice["cable"].update(over=bows[core], up=[round(float(value), 9) for value in lift])
+                choice["cable"]["over"] = bows[core]
             if core in pairs:  # twisting with its pair's other core on the way in (`_twisted_in`)
                 other, turns = pairs[core]
                 start = np.linalg.solve(move, np.append(ends[other], 1.0))[:3]
@@ -584,6 +609,11 @@ def _cable_up(jobs):
                 fits[(footprint_id, pad_id)] = (choice["diameter"], fits[(footprint_id, pad_id)][1])
             _conductors.get(_board_key(), {})[(footprint_id, pad_id)] = choice["diameter"]
             cabled_now.add((footprint_id, pad_id))
+            if core:
+                length_fixed_now[(footprint_id, pad_id)] = "The cable starts where its first wire's Length says"
+            elif mouth is not None:
+                length_fixed_now[(footprint_id, pad_id)] = ("The cable starts where its curve starts: Tab, then "
+                                                            "drag the curve's first point")
             held = cores_of.get(footprint_id)
             cores_of[footprint_id] = (name, reference_of[owner], held[2] if held else core + 1, core + 1,
                                       footprint_id != owner)
@@ -2045,6 +2075,11 @@ def _core_up(frame, pad_id, number, shape, choice, wanted):
                       "plated": _plated(shape, choice), "ease": round(ease, 9),
                       "finish": [round(float(value), 9) for value in to], "finish_radius": round(radius, 9),
                       "sync": 0}  # (its Length is where its cable starts, not its way in)
+    if "owner" in cable:  # on through the cable along its path, at its place in it
+        twist_on = cable["place"][4]
+        choice["bend"]["route"] = {"owner": cable["owner"], "up": cable["up"], "place": cable["place"],
+                                   "short": CORE_SHORT_M, "step": round(min(wire_paths.STEP_M, 1.0 / (
+                                       twist_on * TWIST_STEPS)) if twist_on > 1e-9 else wire_paths.STEP_M, 9)}
     if mine:
         wire_paths.ensure_shape(frame, pad_id, frame.get("kls_reference", ""), number, controls)
         wanted.add((frame["kls_id"], pad_id, wire_paths.PATH))
@@ -2121,6 +2156,14 @@ def _hook_bend(footprint_id, pad_id, choice):
     ending = choice.get("end")
     copper = _material_conductor("bare")  # (past the stripped end: a cut end shows copper)
     run_on = bend.get("run_on", 0.0)  # (a pair's longer wire: on past the path, straight)
+    route = None
+    if "route" in bend:  # a cable's core, on through the cable
+        route_path = wire_paths.find(*bend["route"]["owner"], wire_paths.ROUTE)
+        place = bend["route"]["place"]
+        if route_path is not None:
+            route = {"path": route_path, "up": bend["route"]["up"], "at": place[:2], "around": place[2],
+                     "phase": place[3], "twist": place[4], "short": bend["route"]["short"],
+                     "step": bend["route"]["step"]}
     for piece, radius, extra in ((CONDUCTOR, 0.5 * choice["diameter"],
                                   run_on + (ending["strip"] if ending else wire_paths.STUB_M)),
                                  (JACKET, 0.5 * choice["outside"], run_on + (ending["jacket"] if ending else 0.0))):
@@ -2132,7 +2175,7 @@ def _hook_bend(footprint_id, pad_id, choice):
         plated = bend.get("plated", -1.0) if piece == CONDUCTOR and choice["finish"] == "tinned" and not looked else -1.0
         wire_paths.hook(obj, path, bend["anchor"], bend["offset"], bend["turns"], radius, extra, bend["step"],
                         material, copper if piece == CONDUCTOR and not looked else material, plated,
-                        bend.get("ease", 0.0), bend.get("finish"), bend.get("finish_radius"))
+                        bend.get("ease", 0.0), bend.get("finish"), bend.get("finish_radius"), route)
         if piece == JACKET:
             if bend.get("sync", 1):
                 obj[wire_paths.LEAD], obj[wire_paths.FACTOR] = bend["lead"], bend["factor"]

@@ -32,7 +32,7 @@ from .objects import link_owned, set_visible
 from .state import board, each_loaded
 
 SWITCH = "kileido_wires_bendable"  # the scene's switch (the Wires tab)
-GROUP = "KLS_WirePath_v4"  # (v4: the seam rule only at the seam; v3: Inner and Plated, a trimmed end, a pair easing in and finishing)
+GROUP = "KLS_WirePath_v5"  # (v5: a cable's core on through it along Route; v4: the seam rule only at the seam; v3: Inner and Plated, a trimmed end, a pair easing in and finishing)
 MODIFIER = "KLS wire path"
 PATH = "path"  # a path's piece (wires.PIECE): a wire's, a twisted pair's
 ROUTE = "cable path"  # a cable's path's piece (on its first core's wire): the cable model draws along it
@@ -285,7 +285,7 @@ def reset(footprint_id, pad_id, piece=PATH):
 # --- A wire drawn along its path ------------------------------------------------------------
 
 def hook(obj, path, anchor, offset, turns, radius, extra, step, material=None, inner=None, plated=-1.0,
-         ease=0.0, finish=None, finish_radius=None):
+         ease=0.0, finish=None, finish_radius=None, route=None):
     """`obj` (a wire's conductor or jacket, its mesh the lead's centre line) drawn by GROUP:
     a round of `radius` along the lead and on along `path`, whose start is pinned to `anchor`
     (the footprint's frame, as the wire's mesh); a pair's wire `offset` from its middle there,
@@ -296,7 +296,11 @@ def hook(obj, path, anchor, offset, turns, radius, extra, step, material=None, i
 
     A cable's core: `finish` its end (its attach point, pinned there), `finish_radius` its
     distance from the path's end (a pair's: half their attach points' spacing; else 0), the
-    twist fitted to end there, coming in from `offset` over `ease` (m)."""
+    twist fitted to end there, coming in from `offset` over `ease` (m). `route` (a cable's
+    core): {"path": the cable's path, "up": the cable's up at its mouth (this object's space),
+    "at": (across, up) of the core's place in the cable at its mouth (its pair's axis), "around",
+    "phase", "twist" (turns a metre), "short" (m: ending this short of the cable's end), "step"}:
+    the core on through the cable along its path, its Finish where that starts (live)."""
     modifier = obj.modifiers.get(MODIFIER)
     if modifier is None:
         modifier = obj.modifiers.new(MODIFIER, "NODES")
@@ -308,7 +312,15 @@ def hook(obj, path, anchor, offset, turns, radius, extra, step, material=None, i
               "Radius": float(radius), "Extra": float(extra), "Step": float(step), "Material": material,
               "Inner": inner if inner is not None else material, "Plated": float(plated), "Ease": float(ease),
               "Finish": Vector(finish) if finish is not None else Vector(), "Finishing": float(finish is not None),
-              "Finish Radius": float(offset.length if finish_radius is None else finish_radius)}
+              "Finish Radius": float(offset.length if finish_radius is None else finish_radius),
+              "Routing": float(route is not None)}
+    if route is not None:
+        values.update({"Route": route["path"], "Route Up": Vector(route["up"]),
+                       "Core Axis": Vector((route["at"][0], 0.0, route["at"][1])), "Core Around": float(route["around"]),
+                       "Core Phase": float(route["phase"]), "Core Twist": float(route["twist"]),
+                       "Route Short": float(route["short"]), "Route Step": float(route["step"])})
+    else:
+        values.update({"Route": None})
     changed = False
     for item in group.interface.items_tree:
         if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name in values:
@@ -463,7 +475,14 @@ def path_group():
     distance from the path going from Offset's to Finish Radius over Ease, the twist easing
     in after Ease and out at the end, as many turns as Turns gives, give or take what ends it
     on Finish. Its first point dropped (the lead's last); Extra on past its end, or (below 0)
-    cut back from it."""
+    cut back from it.
+
+    Routing (1: a cable's core, on through the cable): after its Path, on along Route (the
+    cable's path, read in this object's space) to Route Short short of its end, resampled every
+    Route Step, at its place in the cable: Core Axis's X across and Z up from it (its pair's
+    axis), Core Around round that turning Core Twist a metre from Core Phase (radians, from
+    across towards up); the cable's frame Route Up up at its mouth, turning along as little as
+    it can (as the cable model's own). Finish then is where that starts: live, as Route moves."""
     group = bpy.data.node_groups.get(GROUP)
     if group is not None:
         return group
@@ -472,9 +491,13 @@ def path_group():
     for socket, kind in (("Geometry", "Geometry"), ("Path", "Object"), ("Anchor", "Vector"), ("Offset", "Vector"),
                          ("Turns", "Float"), ("Radius", "Float"), ("Extra", "Float"), ("Step", "Float"),
                          ("Material", "Material"), ("Inner", "Material"), ("Plated", "Float"), ("Ease", "Float"),
-                         ("Finish", "Vector"), ("Finishing", "Float"), ("Finish Radius", "Float")):
+                         ("Finish", "Vector"), ("Finishing", "Float"), ("Finish Radius", "Float"),
+                         ("Route", "Object"), ("Routing", "Float"), ("Route Up", "Vector"), ("Core Axis", "Vector"),
+                         ("Core Around", "Float"), ("Core Phase", "Float"), ("Core Twist", "Float"),
+                         ("Route Short", "Float"), ("Route Step", "Float")):
         group.interface.new_socket(name=socket, in_out="INPUT", socket_type=f"NodeSocket{kind}")
     group.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    group.interface.items_tree["Route Step"].default_value = STEP_M
     tree, links = group.nodes, group.links
     source, sink = tree.new("NodeGroupInput"), tree.new("NodeGroupOutput")
     get = source.outputs
@@ -538,6 +561,34 @@ def path_group():
         "Position": new("GeometryNodeInputNamedAttribute", {"Name": AXIS}, data_type="FLOAT_VECTOR").outputs[0]}
                ).outputs["Points"]
     lead = store(lead, order, index)
+    # a cable's core on through the cable: along Route, at its place in it, to Route Short short of its end
+    route = new("GeometryNodeObjectInfo", {"Object": get["Route"]}, transform_space="RELATIVE").outputs["Geometry"]
+    route_total = new("GeometryNodeCurveLength", {"Curve": route}).outputs["Length"]
+    route_trim = new("GeometryNodeTrimCurve", {"Curve": route}, mode="LENGTH")
+    put(0.0, route_trim.inputs[4])
+    put(op("MAXIMUM", op("SUBTRACT", route_total, get["Route Short"]), 1e-6), route_trim.inputs[5])
+    route = new("GeometryNodeResampleCurve", {"Curve": route_trim.outputs["Curve"], "Mode": "Length",
+                                              "Length": op("MAXIMUM", get["Route Step"], 1e-5)}).outputs["Curve"]
+    route_tangent = tree.new("GeometryNodeInputTangent").outputs["Tangent"]
+    route_normal = tree.new("GeometryNodeInputNormal").outputs["Normal"]
+    first_tangent, first_normal = at(route, route_tangent, 0), at(route, route_normal, 0)
+    route_up = vop("NORMALIZE", vop("SUBTRACT", get["Route Up"], scaled(first_tangent, vop(
+        "DOT_PRODUCT", get["Route Up"], first_tangent, output=1))))
+    route_turn = op("ARCTAN2", vop("DOT_PRODUCT", vop("CROSS_PRODUCT", first_normal, route_up), first_tangent,
+                                   output=1), vop("DOT_PRODUCT", first_normal, route_up, output=1))
+    lift = new("ShaderNodeVectorRotate", {"Vector": route_normal, "Axis": route_tangent, "Angle": route_turn},
+               rotation_type="AXIS_ANGLE").outputs["Vector"]
+    side = vop("CROSS_PRODUCT", route_tangent, lift)
+    core_axis = new("ShaderNodeSeparateXYZ", {"Vector": get["Core Axis"]}).outputs
+    core_angle = op("ADD", get["Core Phase"], op("MULTIPLY", op("MULTIPLY", get["Core Twist"], 2.0 * math.pi), along))
+    core_place = vop("ADD", scaled(side, op("ADD", core_axis["X"], op("MULTIPLY", get["Core Around"],
+                                                                        op("COSINE", core_angle)))),
+                     scaled(lift, op("ADD", core_axis["Z"], op("MULTIPLY", get["Core Around"], op("SINE", core_angle)))))
+    route = new("GeometryNodeSetPosition", {"Geometry": route, "Offset": core_place}).outputs["Geometry"]
+    routing = new("FunctionNodeCompare", {"A": get["Routing"], "B": 0.5}, data_type="FLOAT",
+                  operation="GREATER_THAN").outputs["Result"]
+    finish_at = new("GeometryNodeSwitch", {"Switch": routing, "True": at(route, position, 0), "False": get["Finish"]},
+                    input_type="VECTOR").outputs[0]  # (routing: where the core goes on through the cable, live)
     # the path: as the object draws it, in this object's space, resampled; its start on the anchor
     info = new("GeometryNodeObjectInfo", {"Object": get["Path"]}, transform_space="RELATIVE").outputs["Geometry"]
     path = new("GeometryNodeResampleCurve", {"Curve": info, "Mode": "Length", "Length": get["Step"]}).outputs["Curve"]
@@ -556,7 +607,7 @@ def path_group():
     end_normal, end_binormal, end_point = at(path, normal, end), at(path, binormal, end), at(path, position, end)
     begin = op("ARCTAN2", vop("DOT_PRODUCT", get["Offset"], start_binormal, output=1),
                vop("DOT_PRODUCT", get["Offset"], start_normal, output=1))
-    finish_offset = vop("SUBTRACT", get["Finish"], end_point)
+    finish_offset = vop("SUBTRACT", finish_at, end_point)
     finish = op("ARCTAN2", vop("DOT_PRODUCT", finish_offset, end_binormal, output=1),
                 vop("DOT_PRODUCT", finish_offset, end_normal, output=1))
     ease = op("MAXIMUM", get["Ease"], 1e-9)
@@ -577,20 +628,32 @@ def path_group():
     # exactly from the lead's end, and a cable's core exactly onto its Finish
     end = last_of(path)
     from_start = vop("SUBTRACT", vop("ADD", get["Anchor"], get["Offset"]), at(path, position, 0))
-    onto = vop("SUBTRACT", get["Finish"], at(path, position, end))
+    onto = vop("SUBTRACT", finish_at, at(path, position, end))
     lead_in = op("SUBTRACT", 1.0, ramp(along, 0.0, op("MAXIMUM", ease, pin)))
     lead_out = op("MULTIPLY", get["Finishing"], ramp(along, op("SUBTRACT", total, pin), total))
     path = new("GeometryNodeSetPosition", {"Geometry": path, "Offset": vop(
         "ADD", scaled(from_start, lead_in), scaled(onto, lead_out))}).outputs["Geometry"]
-    # its points after the lead's (its first is the lead's last), then a point Extra past its end
-    end = last_of(path)
-    last, before = at(path, position, end), at(path, position, op("SUBTRACT", end, 1))
-    heading = vop("NORMALIZE", vop("SUBTRACT", last, before))
+    # its points after the lead's (its first is the lead's last); a cable's core's on through the
+    # cable after them (its first is the path's last); then a point Extra past the line's end
     points = new("GeometryNodeCurveToPoints", {"Curve": path}, mode="EVALUATED").outputs["Points"]
     points = new("GeometryNodeDeleteGeometry", {"Geometry": points, "Selection": new(
         "FunctionNodeCompare", {"A": index, "B": 0}, data_type="INT", operation="EQUAL").outputs["Result"]},
                  domain="POINT").outputs["Geometry"]
     points = store(points, order, op("ADD", index, 1.0e6))
+    onward = new("GeometryNodeCurveToPoints", {"Curve": route}, mode="EVALUATED").outputs["Points"]
+    onward = new("GeometryNodeDeleteGeometry", {"Geometry": onward, "Selection": op(
+        "MAXIMUM", op("LESS_THAN", get["Routing"], 0.5), new("FunctionNodeCompare", {"A": index, "B": 0},
+                                                              data_type="INT", operation="EQUAL").outputs["Result"])},
+                 domain="POINT").outputs["Geometry"]
+    onward = store(onward, order, op("ADD", index, 3.0e6))
+    so_far = new("GeometryNodeJoinGeometry").outputs["Geometry"]
+    for part in (onward, points, lead):
+        links.new(part, so_far.node.inputs["Geometry"])
+    so_far = new("GeometryNodePointsToCurves", {"Points": so_far, "Weight": new(
+        "GeometryNodeInputNamedAttribute", {"Name": order}, data_type="FLOAT").outputs["Attribute"]}).outputs["Curves"]
+    end = last_of(so_far)
+    last, before = at(so_far, position, end), at(so_far, position, op("SUBTRACT", end, 1))
+    heading = vop("NORMALIZE", vop("SUBTRACT", last, before))
     more = new("FunctionNodeCompare", {"A": get["Extra"], "B": 1e-9}, data_type="FLOAT",
                operation="GREATER_THAN").outputs["Result"]
     stub = new("GeometryNodePoints", {"Count": new("GeometryNodeSwitch", {"Switch": more, "True": 1, "False": 0},
@@ -599,7 +662,7 @@ def path_group():
                                       "Radius": 0.0}).outputs["Points"]
     stub = store(stub, order, 1.0e7)
     joined = new("GeometryNodeJoinGeometry").outputs["Geometry"]
-    for part in (stub, points, lead):
+    for part in (stub, onward, points, lead):
         links.new(part, joined.node.inputs["Geometry"])
     line = new("GeometryNodePointsToCurves", {"Points": joined, "Weight": new(
         "GeometryNodeInputNamedAttribute", {"Name": order}, data_type="FLOAT").outputs["Attribute"]}).outputs["Curves"]
@@ -684,7 +747,7 @@ def _sync():
     from . import wires  # (wires imports this module)
     changed = False
     for _ in each_loaded():
-        if board.collection is None:
+        if board.collection is None or board.drop_if_freed("wire sync"):
             continue
         # a cable's path whose start moved: its mouth there, its cores routed into it again; a path
         # left as it was while in Edit Mode, now out of it: the wires again
@@ -731,11 +794,51 @@ def _sync():
     return None
 
 
+# --- Undo and redo ------------------------------------------------------------------------------
+
+@bpy.app.handlers.persistent
+def _undone(*_):
+    """An undo or redo step read back the data it changed: what this module held from before is
+    dropped (a pending length sync would read freed data: Blender can crash on it). A board
+    whose data the step freed starts over (state.drop_if_freed: its live KiCad sends it again,
+    and that snapshot builds its wires); one whose data is all still there gets its wires
+    again (`_rewire`), as the step left their settings."""
+    global _sync_due
+    if bpy.app.timers.is_registered(_sync):
+        bpy.app.timers.unregister(_sync)
+    _sync_due = False
+    _in_front.clear()
+    _deferred.clear()
+    kept = False
+    for _ in each_loaded():
+        kept |= not board.drop_if_freed("undo")
+    if kept and not bpy.app.timers.is_registered(_rewire):
+        bpy.app.timers.register(_rewire, first_interval=0.05)
+
+
+def _rewire():
+    """The wires again after an undo or redo step, on each board whose data it left in place."""
+    from . import wires  # (wires imports this module)
+    for _ in each_loaded():
+        try:
+            if board.collection is not None and not board.drop_if_freed("undo, wires", resync=True):
+                wires.refresh()
+        except ReferenceError:  # (freed after all: its next snapshot starts over)
+            continue
+    return None
+
+
 def install():
     if _updated not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(_updated)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _undone not in handlers:
+            handlers.append(_undone)
 
 
 def uninstall():
     if _updated in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_updated)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _undone in handlers:
+            handlers.remove(_undone)

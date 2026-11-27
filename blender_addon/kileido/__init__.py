@@ -1149,6 +1149,10 @@ def _draw_wire(layout, scene, label, item):
         button.footprint_id = item.footprint_id
     too_thick = wires.fit_note(item)
     cabled = wires.cabled(item)
+    fielded = bool(fixed)  # (what KiCad's field fixes, before Length below)
+    length_why = wires.length_fixed(item)
+    if length_why:  # a cable's wire whose Length places nothing now: shown, not to be changed
+        fixed = {**fixed, "length_mm": round(item.length_mm, 1)}
     gauge_awg = fixed.get("gauge", item.gauge) != "FOOTPRINT"
     main = [("gauge", "Gauge"), ("colour", "Colour"), ("cable", "Cable"),
             *((("cable_length_mm", "Cable length (mm)"),) if cabled else ()), ("direction", "Direction"),
@@ -1159,9 +1163,10 @@ def _draw_wire(layout, scene, label, item):
         main = [row for row in main if row[0] not in ("gauge", "twist_with", "twists_per_cm")]
     _draw_wire_rows(box.column(align=True), item, main, fixed, too_thick)
     notes = [(too_thick, "ERROR"), (wires.twist_note(item), "INFO"), (wires.look_note(item), "ERROR"),
-             (wires.end_note(item), "ERROR"), (wires.cable_note(item), "INFO" if cabled else "ERROR")]
+             (wires.end_note(item), "ERROR"), (wires.cable_note(item), "INFO" if cabled else "ERROR"),
+             (f"Length: {length_why}" if length_why else None, "LOCKED")]
     if field is not None:
-        notes.append((f"Set by KiCad's field \u201c{field[0]}\u201d" if fixed else None, "LOCKED"))
+        notes.append((f"Set by KiCad's field \u201c{field[0]}\u201d" if fielded else None, "LOCKED"))
         notes.append((f"\u201c{field[0]}\u201d: not understood: {', '.join(field[2])}" if field[2] else None,
                       "ERROR"))
     for note, icon in notes:
