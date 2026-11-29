@@ -7,6 +7,8 @@ On the wire test board (run_wires.py), with a second copy of it in slot 2:
   back and forth together, both boards stay, no request to KiCad;
 - a wire's path bent by hand, undone and redone: its end point and Length go back and forth;
 - reflowed solder switched off, undone and redone: the solder builds again on the board kept;
+- a wire built anew with no undo step after an undo (a KiCad edit's way), then an undo: Blender
+  keeps going (Blender 5.1.0 crashed on a mesh swapped onto a wire) and the wire goes back;
 - a KiCad change (a full snapshot) after an undo step, then an undo past it: the board stays,
   KiCad is asked for it once, and the board it sends applies;
 - undone past the boards' first loads: each board starts over, asking KiCad for it once.
@@ -148,6 +150,21 @@ def main():
         alive()
         assert not bpy.context.scene.kileido_solder_reflowed
         solder.refresh()
+        assert asked == [], asked
+
+        # A wire built anew with no undo step after an undo (as a KiCad edit does, from a timer), then
+        # an undo: Blender keeps going (a new mesh swapped onto a wire then crashed Blender 5.1.0: wires
+        # are built again in place), and the wire goes back with the step
+        original = jacket("J2")[wires.KEY]
+        bpy.ops.ed.undo_push(message="mark")
+        setting("J1").colour = "WHITE"
+        bpy.ops.ed.undo_push(message="white")
+        step(bpy.ops.ed.undo)
+        setting("J2").gauge = "AWG20"  # (no push)
+        assert jacket("J2")[wires.KEY] != original
+        step(bpy.ops.ed.undo)
+        alive()
+        assert setting("J2").gauge == "AWG22" and jacket("J2")[wires.KEY] == original
         assert asked == [], asked
 
         # KiCad sends the board (a change) after an undo step; then an undo past it: the board

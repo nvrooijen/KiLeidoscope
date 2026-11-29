@@ -591,7 +591,8 @@ def _shape(obj):
     if obj.type == "MESH":
         mesh = obj.data
         return ([slot.material for slot in obj.material_slots],
-                (mesh.as_pointer(), mesh.name, len(mesh.vertices), len(mesh.polygons)), lambda: _mesh_arrays(mesh))
+                (mesh.as_pointer(), mesh.name, len(mesh.vertices), len(mesh.polygons), obj.get(WIRE_KEY)),
+                lambda: _mesh_arrays(mesh))  # (a wire's mesh is built again in place: its key tells)
     if obj.type not in SHAPED:
         return None
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())

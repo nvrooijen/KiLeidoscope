@@ -2091,7 +2091,7 @@ def _wire(frame, pad_id, number, inputs, keyed):
         if obj is not None:
             wire_paths.unhook(obj)  # (bent by hand before)
         name = components.wire_name(reference, number, piece)
-        mesh = bpy.data.meshes.new(name)
+        mesh = _mesh_for(obj, name)
         mesh.from_pydata(vertices.tolist(), [], faces)
         mesh.polygons.foreach_set("use_smooth", smooth)
         mesh.materials.append(material)
@@ -2102,9 +2102,9 @@ def _wire(frame, pad_id, number, inputs, keyed):
             obj["kileido_owned"] = 1
             obj[FOOTPRINT], obj[PAD], obj[PIECE] = footprint_id, pad_id, piece
             link_owned(obj, "components")
-        else:
+        elif obj.data != mesh:  # (its mesh was shared: a new one; the solder sees the change by KEY)
             old = obj.data
-            obj.data = mesh  # a new mesh: the solder sees the wire changed (solder._parts)
+            obj.data = mesh
             if old is not None and old.users == 0:
                 bpy.data.meshes.remove(old)
         obj[KEY] = key
@@ -2290,7 +2290,7 @@ def _bent_wire(frame, pad_id, number, choice, key, line, kind):
     for piece, ((vertices, faces, smooth), line_points, material) in made.items():
         obj = components.find(components.WIRE, footprint_id, pad_id, piece)
         name = components.wire_name(reference, number, piece)
-        mesh = bpy.data.meshes.new(name)
+        mesh = _mesh_for(obj, name)
         mesh.from_pydata(vertices.tolist(), [], faces)
         mesh.polygons.foreach_set("use_smooth", smooth)
         mesh.materials.append(material)
@@ -2308,9 +2308,9 @@ def _bent_wire(frame, pad_id, number, choice, key, line, kind):
             obj["kileido_owned"] = 1
             obj[FOOTPRINT], obj[PAD], obj[PIECE] = footprint_id, pad_id, piece
             link_owned(obj, "components")
-        else:
+        elif obj.data != mesh:  # (its mesh was shared: a new one; the solder sees the change by KEY)
             old = obj.data
-            obj.data = mesh  # a new mesh: the solder sees the wire changed (solder._parts)
+            obj.data = mesh
             if old is not None and old.users == 0:
                 bpy.data.meshes.remove(old)
         obj[KEY] = key
@@ -2638,6 +2638,25 @@ def _trimmed(points, tangents, by):
     share = min(max(share, 0.0), 1.0)
     cut_at = points[keep - 1] + (points[keep] - points[keep - 1]) * share
     return np.vstack((points[:keep], cut_at)), np.vstack((tangents[:keep], tangents[keep]))
+
+
+def _mesh_for(obj, name):
+    """The mesh a wire piece is built into: its object's own, emptied, or a new one (no object
+    yet, or its mesh shared). Built in place: an object given a new mesh outside an undo step
+    (a KiCad edit, a setting), then an undo, crashes Blender 5.1.0."""
+    mesh = obj.data if obj is not None and isinstance(obj.data, bpy.types.Mesh) else None
+    if mesh is None or mesh.users != 1:
+        return bpy.data.meshes.new(name)
+    mesh.clear_geometry()
+    mesh.materials.clear()
+    for layer in list(mesh.uv_layers):
+        mesh.uv_layers.remove(layer)
+    for attribute in [attribute.name for attribute in mesh.attributes
+                      if attribute.name in (wire_paths.AXIS, wire_paths.AXIS_START)]:
+        mesh.attributes.remove(mesh.attributes[attribute])
+    if mesh.name != name:
+        mesh.name = name
+    return mesh
 
 
 def _uv_map(mesh, line):

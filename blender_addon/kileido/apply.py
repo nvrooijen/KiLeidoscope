@@ -156,8 +156,12 @@ def _end_snapshot():
         elif obj.get("kls_cosmetic_layer") is not None:
             if obj.get("kls_board_path") != board.board_path:
                 set_visible(obj, False)
-        elif obj.get("kls_wire_end_source") is not None:
-            continue  # a wire library's item placed on a wire: its mesh is the library's, shared (wires.py)
+        elif obj.get(wires.FOOTPRINT) is not None or obj.get("kls_wire_end_source") is not None:
+            # a wire's (or a wire library's item on it, its mesh the library's): wires.refresh below
+            # keeps it where its inputs did not change, builds it anew where they did, or takes it away.
+            # Emptied here, every wire was built anew on each snapshot, and an undo past one crashed
+            # Blender 5.1.0 (the replaced meshes)
+            continue
         elif obj.type == "MESH":
             obj.data.clear_geometry()
         else:
