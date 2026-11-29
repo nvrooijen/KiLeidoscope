@@ -93,8 +93,8 @@ def _remade():
 def _rebind(collection, names):
     """The current board takes its data back by name. A material or node group made after
     the step (by a snapshot the step took back) is made again by its name once the step is
-    over (`_remade`: making data inside an undo handler crashes Blender 5.1's depsgraph); a
-    layer's copper material is made again on its first use (materials.layer_material)."""
+    over (`_remade`: the handler itself only reads and rebinds, it makes no data); a layer's
+    copper material is made again on its first use (materials.layer_material)."""
     from . import cut, laminate, parts
     board.collection = collection
     found = {role: bpy.data.materials.get(name) for role, name in names["materials"].items()}
