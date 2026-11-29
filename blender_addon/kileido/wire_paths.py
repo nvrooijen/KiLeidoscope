@@ -825,25 +825,23 @@ def _sync():
 @bpy.app.handlers.persistent
 def _undone(*_):
     """An undo or redo step read back the data it changed: what this module held from before is
-    dropped (a pending length sync would read freed data: Blender can crash on it). A board
-    whose data the step freed starts over (state.drop_if_freed: its live KiCad sends it again,
-    and that snapshot builds its wires); one whose data is all still there gets its wires
-    again (`_rewire`), as the step left their settings."""
+    dropped (a pending length sync would read freed data: Blender can crash on it). The boards
+    have their data back by then (undo.py's handler runs first); the wires' notes follow the
+    settings the step left (`_rewire`: each wire's key matches its objects again, so none is
+    built anew)."""
     global _sync_due
     if bpy.app.timers.is_registered(_sync):
         bpy.app.timers.unregister(_sync)
     _sync_due = False
     _in_front.clear()
     _deferred.clear()
-    kept = False
-    for _ in each_loaded():
-        kept |= not board.drop_if_freed("undo")
-    if kept and not bpy.app.timers.is_registered(_rewire):
+    if any(True for _ in each_loaded()) and not bpy.app.timers.is_registered(_rewire):
         bpy.app.timers.register(_rewire, first_interval=0.05)
 
 
 def _rewire():
-    """The wires again after an undo or redo step, on each board whose data it left in place."""
+    """The wires' notes after an undo or redo step, as the settings it left say (a wire whose
+    objects match its settings is kept: nothing is built anew)."""
     from . import wires  # (wires imports this module)
     for _ in each_loaded():
         try:

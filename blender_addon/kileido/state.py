@@ -51,6 +51,7 @@ class BoardState:
         self.pose_of = ""
         self.hidden = False  # its eye in the Boards list is shut (slots.set_hidden); kept like the pose
         self.saved_copy = False  # rebuilt from a saved .blend (saved.restore) until its KiCad sends it again
+        self.frame_stamp = 0  # KiCad frames that changed it (undo.stamp): an undo past one asks for the board again
         self.heights = {}  # copper layer name -> z (m)
         self.layer_thickness = {}  # stackup thickness (m) of copper, mask, ... by layer name
         self.thickness_m = 0.0

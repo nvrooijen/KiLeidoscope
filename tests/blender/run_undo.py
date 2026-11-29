@@ -2,7 +2,9 @@
 
 Applies the fixture board, takes an undo step, changes the board (cut plane, a second full
 snapshot, a model-less update), undoes, then touches the scene again the way the live timer
-and the panel do. Each stage prints before it runs, so a crash shows where it died.
+and the panel do. Each stage prints before it runs, so a crash shows where it died. After
+each undo the board keeps its data (undo.py takes it back by name), and KiCad is asked for
+the board once: each undo here takes back a snapshot KiCad sent.
 """
 
 import json
@@ -15,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, cut, models, state  # noqa: E402
+from kileido import apply, cut, live, models, state  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -34,6 +36,8 @@ def main():
     kileido.register()
     fixture = ROOT / "tests" / "fixtures" / "synthetic_rf_geometry.kicad_dump.json"
     frames = b"".join(snapshot_frames(snapshot_from_jsonable(json.loads(fixture.read_text(encoding="utf-8")))))
+    asked = []  # live.request_resync calls (no KiCad here)
+    live.request_resync = lambda adopt=False: asked.append(adopt)
     try:
         stage("load board")
         apply.load_frames(frames)
@@ -58,6 +62,10 @@ def main():
             group = bpy.data.node_groups.get(cut.GROUP)
             print("  cut property", bpy.context.scene.kileido_cut, "group", group is not None,
                   "plane", bpy.data.objects.get(cut.PLANE) is not None, flush=True)
+            # The board kept its data, and asked KiCad for itself once (the undo took back its snapshot)
+            assert state.board.collection is not None and state.board.collection.name
+            assert all(material.name for material in state.board.materials.values())
+            assert len(asked) == step + 1, asked
             for label, probe in (("collection", lambda: state.board.collection.name),
                                  ("materials", lambda: [m.name for m in state.board.materials.values()]),
                                  ("silk images", lambda: [v["image"].name for v in state.board.silk.values()])):

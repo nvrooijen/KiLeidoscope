@@ -50,6 +50,13 @@ EDGE_NODE = "KLS laminate"
 _bands_set = None
 
 
+def forget():
+    """An undo or redo step: the group may be its older self at the same address, so the
+    bands are set again on the next update."""
+    global _bands_set
+    _bands_set = None
+
+
 def group_name():
     """The board's group: it holds the board's stackup bands (board 2's "B2 KLS_Laminate_v3")."""
     return slot_prefix(board.slot) + GROUP

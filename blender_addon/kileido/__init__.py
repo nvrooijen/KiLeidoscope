@@ -28,7 +28,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 from . import (apply, camera, collisions, columns, cosmetics, cut, dump, edge_plating, findings, findings_draw,
                findings_markers, focus, fold, footprints, high_speed_panel, hole_cut, holes, hotkeys, ims, join,
                kicad_cli, kicad_app, layers, lighting, live, models, packages, parts, phase, pick, poses, protection,
-               render_depth, saved, slots, solder, studio, watcher, wire_libraries, wire_paths, wires)
+               render_depth, saved, slots, solder, studio, undo, watcher, wire_libraries, wire_paths, wires)
 from . import arrangement, boardprops
 from .objects import outline_bounds, view3d_spaces
 from . import state
@@ -2750,6 +2750,7 @@ def register():
     findings_draw.install()
     findings_markers.install()
     solder.install()
+    undo.install()  # last: its undo handlers go first (the boards take their data back before the others read it)
     bpy.app.handlers.load_post.append(_file_loaded)
     bpy.app.handlers.frame_change_pre.append(phase.on_frame)
     bpy.types.TOPBAR_MT_file_import.append(_menu_import)
@@ -2794,6 +2795,7 @@ def unregister():
     findings_draw.uninstall()
     findings_markers.uninstall()
     solder.uninstall()
+    undo.uninstall()
     edge_plating.uninstall()
     for name in _scene_properties():
         delattr(bpy.types.Scene, name)

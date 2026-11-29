@@ -15,7 +15,7 @@ from mathutils import Vector
 
 from . import (cosmetics, cut, edge_plating, findings, findings_draw, focus, fold, footprints, highlight, holes, ims,
                laminate, layers, lighting, materials, models, nodes, parts, phase, poses, protection, render_depth,
-               saved, solder, studio, transform, wires)
+               saved, solder, studio, transform, undo, wires)
 from . import kicad_app
 from .client import FrameDecoder
 from .objects import (OUTLINE, VIEW_CLIP_START_M, ensure_groups, hide, lookup, outline_bounds, owned_object,
@@ -28,6 +28,9 @@ from .state import board
 
 MIN_TRANSPARENT_BOUNCES = 32
 SECTION_INPUTS = ("board", "layer_data", "appearance", "stackup")  # frames the cut plane's section reads
+# Frames that change the board's Blender data: counted (undo.stamp), so an undo that takes one back asks
+# KiCad for the board again
+CHANGING = ("board", "layer_data", "appearance", "footprints", "stackup", "snapshot_end", "flex", "export")
 PLATED_WALL_INSET_M = 5e-6  # a plated drill wall stands this far inside its drill: clear of a board edge
                            # that follows the drill (a castellation drawn as a notch)
 
@@ -96,6 +99,8 @@ def apply_frame(header, arrays):
         cut.invalidate()
         laminate.update_bands()
         edge_plating.invalidate()
+    if message_type in CHANGING:
+        undo.stamp()
     studio.note_frame(message_type)  # studio add-ons: an update arrived
 
 
