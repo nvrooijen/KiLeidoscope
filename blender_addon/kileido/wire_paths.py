@@ -1,4 +1,4 @@
-"""Wires bent by hand (a trial, behind the Wires tab's "Bend by hand" switch, SWITCH).
+"""Wires bent by hand (Bend by hand: click a wire, Tab, move its path's points).
 
 A wire's way past its lead (wires._lead: up through the hole and its bend; a twisted pair's,
 up to where its twist has set in) is a path: a Bezier curve object hanging from the
@@ -16,7 +16,7 @@ middle: each wire turns round it.
   them (MADE: the points it was made with). Shaped, it is kept: a Length typed then moves
   its end along the way it heads there; and its own length becomes the wire's Length (a
   moment after an edit, `_sync`).
-- Not wanted (its wire gone, the switch off): hidden (PARKED), kept, so a part deleted in
+- Not wanted (its wire gone): hidden (PARKED), kept, so a part deleted in
   KiCad and brought back finds its shape again. Reset bend: made anew.
 """
 
@@ -31,8 +31,7 @@ from . import components, nodes, solder
 from .objects import link_owned, set_visible
 from .state import board, each_loaded
 
-SWITCH = "kileido_wires_bendable"  # the scene's switch (the Wires tab)
-GROUP = "KLS_WirePath_v5"  # (v5: a cable's core on through it along Route; v4: the seam rule only at the seam; v3: Inner and Plated, a trimmed end, a pair easing in and finishing)
+GROUP ="KLS_WirePath_v5"  # (v5: a cable's core on through it along Route; v4: the seam rule only at the seam; v3: Inner and Plated, a trimmed end, a pair easing in and finishing)
 MODIFIER = "KLS wire path"
 PATH = "path"  # a path's piece (wires.PIECE): a wire's, a twisted pair's
 ROUTE = "cable path"  # a cable's path's piece (on its first core's wire): the cable model draws along it
@@ -56,11 +55,6 @@ STEP_M = 0.5e-3  # a single wire's points along its path
 STUB_M = 0.1e-3  # the conductor past the jacket at the far end: its cut end shows
 MIN_PATH_M = 0.5e-3
 _sync_due = False
-
-
-def enabled(scene=None):
-    """Every wire runs along a path (the trial's switch, SWITCH, is gone: kept for old files)."""
-    return True
 
 
 # --- The path -------------------------------------------------------------------------------
@@ -120,6 +114,29 @@ def start_of(path):
         heading = np.array(points[1][1], dtype=float) - start
     size = float(np.linalg.norm(heading))
     return (start, heading / size) if size > 1e-12 else None
+
+
+def pin_start(path, start, ahead):
+    """A path shaped by hand kept starting at `start` heading `ahead` (unit; the footprint's
+    frame), as a cable's from a plugged housing's mouth: its first point moved there, its handles
+    turned along `ahead`, as long as they were; the rest of its shape kept. True when it moved.
+    Open in Edit Mode, it waits (`_deferred`: the wires again once out of it)."""
+    found = start_of(path)
+    start, ahead = np.asarray(start, dtype=float), np.asarray(ahead, dtype=float)
+    if found is None or (np.allclose(found[0], start, atol=1e-7) and np.allclose(found[1], ahead, atol=1e-6)):
+        return False
+    if _editing(path):
+        _defer(path)
+        return False
+    co, left, right = (np.array(value, dtype=float) for value in _points(path)[0])
+    out, back = max(float(np.linalg.norm(right - co)), 1e-6), max(float(np.linalg.norm(left - co)), 1e-6)
+    inverse = path.matrix_basis.inverted()
+    first = path.data.splines[0].bezier_points[0]
+    first.handle_left_type = first.handle_right_type = "ALIGNED"
+    first.co = inverse @ Vector(start)
+    first.handle_right = inverse @ Vector(start + ahead * out)
+    first.handle_left = inverse @ Vector(start - ahead * back)
+    return True
 
 
 def length_of(path):
@@ -200,7 +217,13 @@ def _stretch(path, length):
     path[WANTED] = length
 
 
-_deferred = []  # a path left as it was while open in Edit Mode (`_editing`): the wires again after
+_deferred = {}  # board key -> names of its paths left as they were while open in Edit Mode (`_editing`):
+#                 that board's wires again after (`_sync`)
+
+
+def _defer(path):
+    """`path`, of the board in use, left as it was while open in Edit Mode (`_deferred`)."""
+    _deferred.setdefault(board.board_path or board.board_name, set()).add(path.name)
 
 
 def _editing(path):
@@ -221,7 +244,7 @@ def ensure(frame, pad_id, reference, number, start, ahead, length, piece=PATH):
     path, made = ensure_shape(frame, pad_id, reference, number, straight(start, ahead, length), piece)
     if not made and shaped(path) and abs(path.get(WANTED, 0.0) - length) > 1e-7:
         if _editing(path):
-            _deferred.append(path.name)
+            _defer(path)
         else:
             _stretch(path, length)
     return path
@@ -251,7 +274,7 @@ def ensure_shape(frame, pad_id, reference, number, controls, piece=PATH):
             components.attach(path, frame, Matrix.Identity(4))
         if not shaped(path) and path.get(MADE) != _fingerprint(controls):
             if _editing(path):
-                _deferred.append(path.name)
+                _defer(path)
             else:
                 _write(path, controls)
                 made = True
@@ -727,6 +750,7 @@ def _front():
             obj.show_in_front = True
 
 
+@bpy.app.handlers.persistent
 def _updated(_scene, depsgraph):
     """A path's curve changed (shaped by hand, an undo): its wires' Length read a moment after.
     A path selected or no longer: drawn in front of its wire, or behind it again (`_front`)."""
@@ -751,10 +775,11 @@ def _sync():
             continue
         # a cable's path whose start moved: its mouth there, its cores routed into it again; a path
         # left as it was while in Edit Mode, now out of it: the wires again
-        moved = bool(_deferred) and not any(_editing(obj) for obj in board.collection.all_objects
-                                            if obj.type == "CURVE" and obj.get(PIECE) in (PATH, ROUTE))
+        held = board.board_path or board.board_name  # (this board's: `_deferred`)
+        moved = bool(_deferred.get(held)) and not any(_editing(obj) for obj in board.collection.all_objects
+                                                      if obj.type == "CURVE" and obj.get(PIECE) in (PATH, ROUTE))
         if moved:
-            _deferred.clear()
+            _deferred.pop(held, None)
         users = {}
         for obj in board.collection.all_objects:
             path = path_for(obj) if obj.get(PIECE) == "jacket" else None
@@ -772,11 +797,12 @@ def _sync():
             if abs(length - obj.get(WANTED, 0.0)) < 1e-7:
                 continue
             obj[WANTED] = length
-            if obj.get(PIECE) == ROUTE:  # a cable's: its Cable length, on every wire of its footprint
-                for item in getattr(bpy.context.scene, "kileido_wires", ()):
-                    if item.footprint_id == obj[FOOTPRINT] and item.board == wires._board_key():
-                        item["cable_length_mm"] = round(length * 1e3, 4)
-                        changed = True
+            if obj.get(PIECE) == ROUTE:  # a cable's: its Cable length, on every wire of it (a joining footprint's too)
+                owner = next((item for item in getattr(bpy.context.scene, "kileido_wires", ())
+                              if item.footprint_id == obj[FOOTPRINT] and item.board == wires._board_key()), None)
+                for item in wires._cable_members(owner) if owner is not None else ():
+                    item["cable_length_mm"] = round(length * 1e3, 4)
+                    changed = True
                 continue
             for jacket in users.get(obj.name, ()):
                 item = wires.setting(jacket[FOOTPRINT], jacket[PAD])

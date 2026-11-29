@@ -1,6 +1,6 @@
 """Wires soldered into a footprint's plated holes.
 
-So far: KiCad's own wire footprints (Connector_Wire, "SolderWire-0.5sqmm_1x02_P4.6mm_D0.9mm_
+KiCad's own wire footprints (Connector_Wire, "SolderWire-0.5sqmm_1x02_P4.6mm_D0.9mm_
 OD2.1mm"), recognised by name, get a wire in each plated pad, sized from the name (conductor
 D, jacket OD). The tinned conductor runs from just past the solder side up through the hole;
 the jacket starts a little above the pad, rises, bends at 3 times its outside (the rule
@@ -20,6 +20,10 @@ side twist round each other by default (Twist with: Automatic), as do any two wi
 to (Twist with: the other wire) (`_pairs`, `_pair_shape`: its Length rule), each its own
 route first, then together, their jackets touching; Twist with: None, both single wires.
 
+A KiCad field ("KiLeidoscope Wire 1") sets a pad's wire (`parse_field`). Wire libraries
+(wire_libraries) add looks, end items, cables, plugged housings and along items. A wire runs
+on along a path to bend by hand (wire_paths; a twisted pair with an end item: tubes only).
+
 A wire is two closed meshes, children of its footprint's frame (components.attach), so they
 follow it: the conductor, with the contacts role, which the through-hole solder takes as the
 pin in the hole (solder._parts reads wires by WIRE_FOOTPRINT), and the jacket. Neither is a
@@ -27,16 +31,8 @@ model part: board.model_objects_by_fp belongs to KiCad's models and library part
 cleared, hidden and rewritten by their code. Wires have no cross-section: the cut plane leaves
 them whole (cut.materials), so what makes a wire's look need not be a closed solid; a wire
 lying wholly on the removed side is hidden (`follow_cut`), not left standing in front of the cut.
-
-A stranded conductor (the default; Conductor: Solid is one tube) keeps that mesh as the
-bundle's round outline the solder takes as the pin, never drawn: a Geometry Nodes modifier
-draws in its place the gauge's typical strands (STRANDING) as one tile repeated along it
-(`_strands`): round and solid where solder wicks between them (and all along a tinned one's
-stripped end), the outer ring round a plain core where a bare one shows them, a plain core
-inside the jacket.
 """
 
-import functools
 import hashlib
 import json
 import math
@@ -75,10 +71,10 @@ MODEL = "cable"  # a cable model's placed objects (wire_libraries cables): piece
 HOUSING = "housing"  # a plugged housing's placed objects (wire_libraries housings): pieces of its first pad's wire
 PLUG = "kls_wire_plug"  # on a wire's conductor and jacket: it starts at a plugged housing's contact (no joint)
 PLUG_FAN_MM = 5.0  # a plugged housing's wires into their cable: this far past their bend (Length, to start with)
-CABLE_STEPS = 32  # points along a cable core's way from its straight into its model's attach point
 CORE_STRAIGHT_M = 2e-3  # a cable core's way in ends this straight: it enters the cable on its axis
 CORE_SHORT_M = 0.2e-3  # a cable's core ends this short of the cable's far end (inside a sheath's rounded end)
-END_SOURCE = "kls_wire_end_source"  # on an end item's placed object: the collection it was copied from
+END_SOURCE = "kls_wire_end_source"  # on a library item's placed object (an end item's, a cable model's, a
+                                    # housing's, an along item's): the collection it was copied from
 JACKET_ROLE = "jacket"  # a role the solder reads as body, never as metal (solder._metal_tree)
 VERSION = 5  # of the geometry below: a change builds every wire again (5: a look's UV map and colour)
 JACKET_GAP_M = 10e-6  # between the conductor and the jacket's inside: no faces shared, no flicker
@@ -99,7 +95,7 @@ ARCH_STEPS = 32
 # Twisted pairs: two wires on nets KiCad pairs (a final "+"/"-" or "P"/"N") twist round each other
 TWISTS_PER_CM = 1.0  # full turns of a twisted pair per cm along it: typical, unverified
 PAIR_GAP = 0.005  # of their centre distance, between a pair's jackets: where a wire's rings bend round
-                  # the pair's axis, its faces between them reach a little past its round (a cut shows each)
+                  # the pair's axis, its faces between them reach a little past its round (no overlap)
 TIGHTEST = math.pi  # a pair's turn at least this many jacket centre distances long: tighter, the two would
                     # cut into each other between where they lie opposite (their helices' closest points)
 UNTWISTED_M = 2.0e-3  # straight past the later route's end before the two come together: untwisted at the board
@@ -112,6 +108,7 @@ AUTO, NONE = "AUTO", "NONE"  # Twist with: KiCad's pairs, or never; else the oth
 CONVERGE_STEPS = 24
 TWIST_STEPS = 32  # rings in a turn
 UNWIND_STEPS = 12
+DIP_STEPS = 24  # rings along a split pair's S over or under the wires between its two (`_dip_up`)
 
 # Standard wire colours (sRGB), and the order nets that are neither ground nor supply take them
 COLOURS = {"red": (0.78, 0.06, 0.05), "black": (0.035, 0.035, 0.035), "white": (0.86, 0.86, 0.84),
@@ -121,10 +118,10 @@ COLOURS = {"red": (0.78, 0.06, 0.05), "black": (0.035, 0.035, 0.035), "white": (
 SEQUENCE = ("white", "blue", "green", "yellow", "orange", "brown", "grey", "violet")
 GROUNDS = ("GND", "0V", "VSS", "AGND", "DGND", "PGND", "GNDA", "GNDD")
 SUPPLIES = ("VCC", "VDD", "VBAT", "VIN", "VBUS", "VSYS", "+")
-TINNED = (0.80, 0.80, 0.77)  # tin over the strands
+TINNED = (0.80, 0.80, 0.77)  # tin over the copper
 TINNED_KEY = "wire:tinned"
 TIN_ROUGHNESS = 0.35
-COPPER = (0.80, 0.48, 0.30)  # the strands themselves
+COPPER = (0.80, 0.48, 0.30)  # bare copper
 JACKET_ROUGHNESS = 0.45  # PVC
 
 
@@ -310,10 +307,9 @@ def along_rows(item):
     """The Wires column's Along rows: on a wire that owns a path (Bend by hand: a wire, a
     twisted pair's first, a cable's first core), while a library offers along items or it
     has one."""
-    owns = any(path is not None and not path.get(wire_paths.PARKED)
-               for path in (wire_paths.find(item.footprint_id, item.pad_id),
-                            wire_paths.find(item.footprint_id, item.pad_id, wire_paths.ROUTE)))
-    if not wire_paths.enabled() or not owns or not (item.along_key or wire_libraries.along_items()):
+    path = wire_paths.find(item.footprint_id, item.pad_id, wire_paths.ROUTE if cabled(item) else wire_paths.PATH)
+    owns = path is not None and not path.get(wire_paths.PARKED)  # (a cable's core but its first: its way in, none)
+    if not owns or not (item.along_key or wire_libraries.along_items()):
         return ()
     return (("along", "Along"), ("along_mm", "Along at (mm)"))
 
@@ -432,6 +428,15 @@ def cabled(item):
     return (item.footprint_id, item.pad_id) in _cabled.get(_board_key(), set())
 
 
+def steers(item):
+    """Direction turns this wire: any but a cable's core after its first (those run the first
+    core's way, `_cable_up`). The first core owns the cable's path (wire_paths.ROUTE)."""
+    if not cabled(item):
+        return True
+    path = wire_paths.find(item.footprint_id, item.pad_id, wire_paths.ROUTE)
+    return path is not None and not path.get(wire_paths.PARKED)
+
+
 def _cable_colour(colour):
     """A cable entry's core colour as a wire's choice takes it (a COLOURS name, "#rrggbb", or
     two of them striped: "white/orange"), or None."""
@@ -443,13 +448,17 @@ def _cable_colour(colour):
 
 def _cable_up(jobs):
     """Footprints whose wires run into a cable model (Cable, on any of them: wire_libraries
-    cables): each wire a core, in its pad's order, taking the cable's core size, its first
+    cables): each wire a core, in its pad's order, taking its core's size (the cable's, or
+    its own from "sizes": wire_libraries API 8), its first
     core's Direction, and its core colour where the cable gives one (unless the wire's Colour
     or a KiCad field sets one). Other footprints' wires may join it (Cable: Join J7's cable):
     the next cores, footprint by footprint (by reference), each in its pads' order. The model
     is placed, in the first footprint's frame, where the first core's Length ends past its
     way up (along the wires' Direction, its +Z up from the board, turned about its +Y so each
-    core's attach point lies on its wire's side: no wires crossing), and each core's choice
+    core's attach point lies on its wire's side: no wires crossing; a plugged housing's mouth,
+    wire_libraries API 7: on it as it is, its wires' choices taking "mouth": straight on from
+    their contacts; a twisted pair's two, API 9, "untwist" too: `_untwist_up`; a pair split round
+    other cores, "dip": `_dip_up`), and each core's choice
     takes "cable": where it joins the model ("to", "toward": its core's attach point and the
     way on there, in its own footprint's frame) and, on the first core, the model
     ("collection", "model": its place in the frame, "length": the cable's, "tints": each
@@ -502,17 +511,24 @@ def _cable_up(jobs):
             fail(f"Cable \u201c{name}\u201d has {entry['cores']} cores; {reference} {'have' if len(members) > 1 else 'has'} "
                  f"{len(indices)} wires: single wires")
             continue
-        attach = {int(obj[wire_libraries.ATTACH]): np.array(_world(obj)) for obj in collection.all_objects
-                  if obj.get(wire_libraries.ATTACH) is not None}
+        attach = {wire_libraries.core_number(obj[wire_libraries.ATTACH]): np.array(_world(obj))
+                  for obj in collection.all_objects if obj.get(wire_libraries.ATTACH) is not None}
+        attach.pop(None, None)  # (an ATTACH that is no core's number: passed over, logged as it was read)
         missing = [core for core in range(1, entry["cores"] + 1) if core not in attach]
         if missing:
             fail(f"Cable \u201c{name}\u201d: its model marks no attach point for core {missing[0]}: single wires")
             continue
         first = jobs[indices[0]][5]
         colours = list(entry.get("colours") or ())
+        opening = _mouth_of(owner)  # a plugged housing's mouth (wire_libraries API 7): the cable starts there
         for core, (index, item) in enumerate(zip(indices, items)):  # before their ways up are worked out
             choice = jobs[index][5]
-            choice["diameter"], choice["outside"] = round(entry["conductor"], 9), round(entry["outside"], 9)
+            choice.pop("end", None)  # (a cable's core ends in the cable: no end item, the End row hidden)
+            size = entry.get("sizes", ())[core] if core < len(entry.get("sizes", ())) else (entry["conductor"],
+                                                                                           entry["outside"])
+            choice["diameter"], choice["outside"] = round(size[0], 9), round(size[1], 9)  # (API 8: its own size)
+            if opening is not None and jobs[index][0]["kls_id"] == owner and len(jobs[index][4]) > 6:
+                choice["mouth"] = 1  # (from its contact straight on into the cable: `_aimed_lead`)
             if core:  # the cable's cores run one way: its first core's Direction
                 if "direction" in first:
                     choice["direction"] = first["direction"]
@@ -528,31 +544,39 @@ def _cable_up(jobs):
         ahead = leads[0]["heading"][:3, :3] @ np.array((0.0, -1.0, 0.0))  # the wires' way on (Direction)
         ends = np.array([(move @ np.append(lead["points"][-1], 1.0))[:3] for move, lead in zip(into, leads)])
         # its path shaped by hand: the mouth where the path starts, heading its way (else where the
-        # first core's Length ends, on along the wires' way)
+        # first core's Length ends, on along the wires' way); a plugged housing's mouth: there, the
+        # path's start kept on it
         route = wire_paths.find(jobs[indices[0]][0]["kls_id"], jobs[indices[0]][1], wire_paths.ROUTE)
         mouth = wire_paths.start_of(route) if route is not None and not route.get(wire_paths.PARKED) \
             and wire_paths.shaped(route) else None
+        if opening is not None:
+            if mouth is not None:  # (dragged off it: back onto it, heading its way)
+                wire_paths.pin_start(route, opening[:3, 3], opening[:3, 1])
+            mouth = (opening[:3, 3], opening[:3, 1])
         if mouth is not None:
             ahead = mouth[1]
-        up = np.array((0.0, 0.0, 1.0)) if abs(ahead[2]) < 0.99 else np.array((0.0, -1.0, 0.0))
-        across = np.cross(ahead, up)
-        across /= np.linalg.norm(across)
-        up = np.cross(across, ahead)
-        # turned about its +Y so each core's attach point lies on its wire's side (no wires
-        # crossing on their way in): the turn laying the attach points, round their middle,
-        # best over the wires' ends, round theirs (each a complex number: across + i up)
-        spots = np.array([attach[core + 1][[0, 2], 3] for core in range(len(indices))])
-        spots = spots[:, 0] - spots[:, 0].mean() + 1j * (spots[:, 1] - spots[:, 1].mean())
-        offsets = ends - ends.mean(axis=0)
-        fit = complex(np.sum((offsets @ across + 1j * (offsets @ up)) * np.conj(spots)))
-        if abs(fit) > 1e-12:  # (none: the wires' ends in a line along the way on, or one core: kept up)
-            turn = fit / abs(fit)
-            across, up = turn.real * across + turn.imag * up, turn.real * up - turn.imag * across
+        if opening is not None:  # on the housing's mouth as it is: its +Z up (not turned)
+            across, up = opening[:3, 0], opening[:3, 2]
+        else:
+            up = np.array((0.0, 0.0, 1.0)) if abs(ahead[2]) < 0.99 else np.array((0.0, -1.0, 0.0))
+            across = np.cross(ahead, up)
+            across /= np.linalg.norm(across)
+            up = np.cross(across, ahead)
+            # turned about its +Y so each core's attach point lies on its wire's side (no wires
+            # crossing on their way in): the turn laying the attach points, round their middle,
+            # best over the wires' ends, round theirs (each a complex number: across + i up)
+            spots = np.array([attach[core + 1][[0, 2], 3] for core in range(len(indices))])
+            spots = spots[:, 0] - spots[:, 0].mean() + 1j * (spots[:, 1] - spots[:, 1].mean())
+            offsets = ends - ends.mean(axis=0)
+            fit = complex(np.sum((offsets @ across + 1j * (offsets @ up)) * np.conj(spots)))
+            if abs(fit) > 1e-12:  # (none: the wires' ends in a line along the way on, or one core: kept up)
+                turn = fit / abs(fit)
+                across, up = turn.real * across + turn.imag * up, turn.real * up - turn.imag * across
         reach = max(first["length"] - leads[0]["length"], MIN_RUN_M)
         model = np.identity(4)
         model[:3, 0], model[:3, 1], model[:3, 2] = across, ahead, up
         model[:3, 3] = mouth[0] if mouth is not None else ends.mean(axis=0) + ahead * reach
-        if mouth is not None and items[0] is not None:  # its first core's Length: to the mouth, as it is now
+        if mouth is not None and opening is None and items[0] is not None:  # its first core's Length: to the mouth
             items[0]["length_mm"] = round((leads[0]["length"] + float(np.linalg.norm(
                 mouth[0] - ends.mean(axis=0)))) * 1e3, 1)
         if route is not None:  # (wire_paths._sync: a start moved since, the mouth goes there)
@@ -568,6 +592,8 @@ def _cable_up(jobs):
         for (one, two), turns in entry.get("pairs", ()):
             if max(one, two) <= len(indices):
                 pairs[one - 1], pairs[two - 1] = (two - 1, turns), (one - 1, turns)
+        _untwist_up(jobs, indices, into, leads, ends, joints, pairs)  # (a housing's pairs: straight first)
+        _dip_up(jobs, indices, into, leads, ends, joints, pairs, model)  # (a split pair: over or under first)
         bows = _bows(ends, [joint[:3, 3] for joint in joints], model,
                      [jobs[index][5]["outside"] for index in indices], pairs)
         places = {}  # core -> (across, up of its axis; round it; phase; turns a metre): at the mouth, the model's
@@ -593,7 +619,7 @@ def _cable_up(jobs):
                                "owner": [owner, owner_pad], "place": [round(value, 9) for value in places[core]]}
             if bows[core]:  # passing another core on the way in: over or under it
                 choice["cable"]["over"] = bows[core]
-            if core in pairs:  # twisting with its pair's other core on the way in (`_twisted_in`)
+            if core in pairs:  # twisting with its pair's other core on the way in (`_core_up`)
                 other, turns = pairs[core]
                 start = np.linalg.solve(move, np.append(ends[other], 1.0))[:3]
                 end = np.linalg.solve(move, joints[other])[:3, 3]
@@ -609,7 +635,9 @@ def _cable_up(jobs):
                 fits[(footprint_id, pad_id)] = (choice["diameter"], fits[(footprint_id, pad_id)][1])
             _conductors.get(_board_key(), {})[(footprint_id, pad_id)] = choice["diameter"]
             cabled_now.add((footprint_id, pad_id))
-            if core:
+            if opening is not None:
+                length_fixed_now[(footprint_id, pad_id)] = "The cable starts at its housing's mouth"
+            elif core:
                 length_fixed_now[(footprint_id, pad_id)] = "The cable starts where its first wire's Length says"
             elif mouth is not None:
                 length_fixed_now[(footprint_id, pad_id)] = ("The cable starts where its curve starts: Tab, then "
@@ -617,6 +645,177 @@ def _cable_up(jobs):
             held = cores_of.get(footprint_id)
             cores_of[footprint_id] = (name, reference_of[owner], held[2] if held else core + 1, core + 1,
                                       footprint_id != owner)
+
+
+def _pair_room(near, far, outside, turns):
+    """The way a twisted pair's two need short of their attach points (m): to come together,
+    from `near` to `far` off their middle (`_core_up`'s ease, whole: CONVERGE_TIMES as long as
+    they move, CONVERGE_OD jacket centre distances at least, and at most 0.45 of the way), then
+    half a lay (`turns` a metre) to turn into their places there: wire_libraries API 9's rule,
+    for `_untwist_up` and `_dip_up`."""
+    return max(CONVERGE_TIMES * abs(near - far), CONVERGE_OD * outside) / 0.45 + 0.5 / turns
+
+
+def _untwist_up(jobs, indices, into, leads, ends, joints, pairs):
+    """A plugged housing's twisted pairs untwisted from their contacts first (wire_libraries
+    API 9: its entry's "untwist"), for `_cable_up` (its cable's cores' `jobs` indices, `into`
+    the first footprint's frame, their `leads`, `ends` and `joints` there, `pairs`: core ->
+    (its other, turns)). Both wires of such a pair take "untwist" in their choices: how far their
+    ways up run on straight (`_untwisted`), the same for both, "untwist" from their contacts less
+    their ways up, cut back to leave the two room short of their attach points to come together
+    (`_core_up`'s ease, whole) and half a lay to turn into their places there (a faster turn
+    would outrun its rings, a lay's TWIST_STEPS: jackets into each other between them); their
+    `leads` and `ends` then run that far."""
+    for core, (other, turns) in pairs.items():
+        if other < core:
+            continue
+        pair, wanted = (core, other), []
+        for each in pair:
+            frame, shape = jobs[indices[each]][0], jobs[indices[each]][4]
+            key = plugged(frame["kls_id"]) if shape[0] == "plug" else ""
+            found = wire_libraries.housing(key) if key else None
+            wanted.append(found[0].get("untwist", 0.0) if found is not None else 0.0)
+        if min(wanted) <= 0.0:
+            continue
+        way = into[core][:3, :3] @ leads[core]["tangents"][-1]
+        way = way / np.linalg.norm(way)
+        first, last = 0.5 * (ends[core] + ends[other]), 0.5 * (joints[core][:3, 3] + joints[other][:3, 3])
+        near = 0.5 * float(np.linalg.norm(ends[core] - ends[other]))
+        far = 0.5 * float(np.linalg.norm(joints[core][:3, 3] - joints[other][:3, 3]))
+        outside = max(jobs[indices[each]][5]["outside"] for each in pair)
+        room = _pair_room(near, far, outside, turns)
+        run = min(min(wanted) - max(leads[each]["length"] for each in pair), float((last - first) @ way) - room)
+        if run <= 1e-9:
+            continue
+        for each in pair:
+            choice = jobs[indices[each]][5]
+            choice["untwist"] = round(run, 9)
+            leads[each] = _lead(jobs[indices[each]][4], choice)
+            ends[each] = (into[each] @ np.append(leads[each]["points"][-1], 1.0))[:3]
+
+
+def _dip_up(jobs, indices, into, leads, ends, joints, pairs, model):
+    """A cable's split pairs (`_cable_up`'s, after `_untwist_up`): a twisted pair whose two
+    wires lie either side of other cores where their ways in start (T568B's 3 and 6 round 4
+    and 5: across the model's X, within their jackets of the line between them) would come
+    together through those. Its two first move as they lie, side by side, over or under them
+    (along the model's Z: the way its attach points lie from theirs, over when level) in a
+    smooth S, CONVERGE_TIMES as long as it is deep and CONVERGE_OD jacket centre distances at
+    least: both wires' choices take "dip" (`_untwisted`), their `leads` and `ends` then run
+    on that far. Only then do they come together and twist (`_core_up`), as deep as that
+    needs, found by halving: from the S's end on, coming together and then twisting (as far
+    as their pair's round), they stay their jackets clear of where the cores between them
+    go (each on its own way in, a pair's two as far as they reach round its middle's). A
+    pair split inside another's first. Its straight run ("untwist") is cut back where the S,
+    the coming together (`_core_up`'s ease, whole) and half a lay to turn need the room."""
+    side, ahead, rise = model[:3, 0], model[:3, 1], model[:3, 2]
+    outsides = [jobs[index][5]["outside"] for index in indices]
+    joint_at = [joint[:3, 3] for joint in joints]
+    onward_at = [joint[:3, 1] / np.linalg.norm(joint[:3, 1]) for joint in joints]
+
+    def flat(point):  # across and up the cable
+        return np.array((float(point @ side), float(point @ rise)))
+
+    def heading(core):  # the way its way in starts (`_core_up`'s), in the first footprint's frame
+        way = into[core][:3, :3] @ (leads[core]["heading"][:3, :3] @ np.array((0.0, -1.0, 0.0)))
+        return way / np.linalg.norm(way)
+
+    split = []
+    for one, (two, turns) in pairs.items():
+        line = flat(ends[two]) - flat(ends[one])
+        if two < one or float(line @ line) < 1e-18:
+            continue
+        between = []
+        for each in range(len(indices)):
+            t = float((flat(ends[each]) - flat(ends[one])) @ line) / float(line @ line)
+            off = float(np.linalg.norm(flat(ends[each]) - flat(ends[one]) - t * line))
+            if each not in (one, two) and 0.0 < t < 1.0 and off < 0.5 * (max(outsides[one], outsides[two])
+                                                                          + outsides[each]):
+                between.append(each)
+        if between:
+            split.append((len(between), one, two, turns, between))
+    for _, one, two, turns, between in sorted(split):
+        outside, far = max(outsides[one], outsides[two]), 0.5 * float(np.linalg.norm(joint_at[one] - joint_at[two]))
+        last, onward = 0.5 * (joint_at[one] + joint_at[two]), onward_at[one]
+        rounds, seen = [], set()  # what lies between: (along, (across, up) along its way, how far it reaches round)
+        for each in between:
+            other = pairs.get(each, (None,))[0]
+            key = (each,) if other is None else (min(each, other), max(each, other))
+            if key in seen:
+                continue
+            seen.add(key)
+            if other is None:
+                start, end, reach = ends[each], joint_at[each], 0.5 * outsides[each]
+            else:
+                start, end = 0.5 * (ends[each] + ends[other]), 0.5 * (joint_at[each] + joint_at[other])
+                reach = 0.5 * max(float(np.linalg.norm(ends[each] - ends[other])),
+                                  float(np.linalg.norm(joint_at[each] - joint_at[other]))) \
+                    + 0.5 * max(outsides[each], outsides[other])
+            points, _ = _joined(start, heading(each), end, onward_at[each], 96)
+            order = np.argsort(points @ ahead)
+            rounds.append(((points @ ahead)[order], np.column_stack((points @ side, points @ rise))[order], reach))
+        theirs = np.mean([joint_at[each] for each in between], axis=0)
+        sign = -1.0 if float((last - theirs) @ rise) < -1e-6 else 1.0  # (under when its place is lower)
+        way = heading(one)
+        up = rise - way * float(rise @ way)
+        across = ends[two] - ends[one] - way * float((ends[two] - ends[one]) @ way)
+        if np.linalg.norm(up) < 1e-9 or np.linalg.norm(across) < 1e-9:  # (heading up the cable, or one behind the other)
+            continue
+        up, across = up / np.linalg.norm(up), across / np.linalg.norm(across)
+        depth = over = 0.0
+        for attempt in range(3):  # (again where its straight run was cut back for the room)
+            start, near = 0.5 * (ends[one] + ends[two]), 0.5 * float(np.linalg.norm(ends[one] - ends[two]))
+            converge = max(CONVERGE_TIMES * abs(near - far), CONVERGE_OD * outside)
+
+            def clear(deep):  # its way from the S's end on (as `_core_up`'s), clear of what lies between
+                first = start + way * (max(CONVERGE_TIMES * deep, CONVERGE_OD * outside) if deep > 0.0 else 0.0) \
+                    + up * (sign * deep)
+                axis, _ = _joined(first, way, last, onward, 128)
+                run = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(axis, axis=0), axis=1))))
+                x = np.clip(run / min(0.45 * float(np.linalg.norm(last - first)), converge), 0.0, 1.0)
+                radius = (near + (far - near) * x * x * (3.0 - 2.0 * x))[:, None]  # (Map Range's smooth step)
+                coming = x < 1.0  # (coming together: each where it is; then twisting: as far as they reach)
+                spots = ((axis[coming] - across * radius[coming], 0.5 * outside),
+                         (axis[coming] + across * radius[coming], 0.5 * outside), (axis[~coming], far + 0.5 * outside))
+                for along, places, reach in rounds:
+                    for points, extra in spots:
+                        there = np.column_stack((np.interp(points @ ahead, along, places[:, 0]),
+                                                 np.interp(points @ ahead, along, places[:, 1])))
+                        here = np.column_stack((points @ side, points @ rise))
+                        if len(points) and float(np.linalg.norm(here - there, axis=1).min()) < \
+                                (reach + extra) * (1.0 + PAIR_GAP):
+                            return False
+                return True
+
+            if clear(0.0):  # (nothing in its way after all)
+                depth = 0.0
+                break
+            low = 0.0
+            depth = 2.0 * (max(reach for _, _, reach in rounds) + far + 0.5 * outside)
+            if clear(depth):
+                for _ in range(32):
+                    if clear(0.5 * (low + depth)):
+                        depth = 0.5 * (low + depth)
+                    else:
+                        low = 0.5 * (low + depth)
+            over = max(CONVERGE_TIMES * depth, CONVERGE_OD * outside)
+            short = over + _pair_room(near, far, outside, turns) - float((last - start) @ way)
+            run = jobs[indices[one]][5].get("untwist", 0.0)
+            if short <= 1e-9 or run <= 0.0 or attempt == 2:
+                break
+            for each in (one, two):
+                choice = jobs[indices[each]][5]
+                choice["untwist"] = round(max(run - short, 0.0), 9)
+                leads[each] = _lead(jobs[indices[each]][4], choice)
+                ends[each] = (into[each] @ np.append(leads[each]["points"][-1], 1.0))[:3]
+        if depth <= 0.0:
+            continue
+        for each in (one, two):
+            choice = jobs[indices[each]][5]
+            by = np.linalg.solve(into[each][:3, :3], up * (sign * depth))  # (in its own footprint's frame)
+            choice["dip"] = {"by": [round(float(value), 9) for value in by], "over": round(over, 9)}
+            leads[each] = _lead(jobs[indices[each]][4], choice)
+            ends[each] = (into[each] @ np.append(leads[each]["points"][-1], 1.0))[:3]
 
 
 def _hermite_weight_at(weight):
@@ -631,7 +830,7 @@ def _hermite_weight_at(weight):
     return 0.5 * (low + high)
 
 
-def _bows(starts, ends, model, outsides, pairs=None):
+def _bows(starts, ends, model, outsides, pairs):
     """How each cable core bows on its way in (`_joined`, from `starts` to `ends`: the first
     footprint's frame) to pass another core that swaps sides with it across the cable (the
     model's X), as a twisted pair's wires do: where the two pass, one over the other (along
@@ -641,7 +840,7 @@ def _bows(starts, ends, model, outsides, pairs=None):
     bows = [[] for _ in starts]
     for one in range(len(starts)):
         for two in range(one + 1, len(starts)):
-            if (pairs or {}).get(one, (None,))[0] == two:
+            if pairs.get(one, (None,))[0] == two:
                 continue
             before, after = float((starts[one] - starts[two]) @ side), float((ends[one] - ends[two]) @ side)
             if before * after >= 0.0:
@@ -657,66 +856,19 @@ def _bows(starts, ends, model, outsides, pairs=None):
     return bows
 
 
-def _twisted_in(start, ahead, end, onward, twist, outside):
-    """A twisted pair's core's way into its cable (`_cable_up`'s "twist": its other core's
-    "from" and "to", "turns" a metre): both round one axis, `_joined`'s way from the middle of
-    their starts to the middle of their attach points; coming together from their pads'
-    spacing to their attach points' over a short way (as `_pair_shape`'s S), then turning
-    round each other, the twist easing in and out, as many turns as the lay gives (whole
-    half turns more or less, to end on their attach points). (points, tangents)."""
-    with_start, with_end, turns = np.array(twist["from"]), np.array(twist["to"]), twist["turns"]
-    first, last = 0.5 * (start + with_start), 0.5 * (end + with_end)
-    span = float(np.linalg.norm(last - first))
-    count = max(CABLE_STEPS, math.ceil(1.5 * turns * span * TWIST_STEPS) + 8)
-    axis, axis_tangents = _joined(first, ahead, last, onward, count)
-    units, spokes = _rings(axis, axis_tangents)
-    units, spokes = np.asarray(units, dtype=float), np.asarray(spokes, dtype=float)
-    binormals = np.cross(units, spokes)
-    run = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(axis, axis=0), axis=1))))
-    total = max(float(run[-1]), 1e-9)
-    near, far = 0.5 * float(np.linalg.norm(start - with_start)), 0.5 * float(np.linalg.norm(end - with_end))
-    converge = min(0.45 * total, max(CONVERGE_TIMES * abs(near - far), CONVERGE_OD * outside))
-    step, _, _ = _smooth(run / converge)
-    radius = far + (near - far) * (1.0 - step)
-    begin = math.atan2(float((start - first) @ binormals[0]), float((start - first) @ spokes[0]))
-    finish = math.atan2(float((end - last) @ binormals[-1]), float((end - last) @ spokes[-1]))
-    wanted = 2.0 * math.pi * turns * max(total - converge, 0.0)
-    turned = finish - begin + 2.0 * math.pi * round((wanted - (finish - begin)) / (2.0 * math.pi))
-    ease, _, _ = _smooth((run - converge) / max(total - converge, 1e-9))
-    angle = begin + turned * ease
-    points = axis + radius[:, None] * (np.cos(angle)[:, None] * spokes + np.sin(angle)[:, None] * binormals)
-    lead_in, _, _ = _smooth(run / converge)  # exactly from its start, exactly onto its attach point
-    lead_out, _, _ = _smooth((run - (total - converge)) / converge)
-    points += (1.0 - lead_in)[:, None] * (start - points[0]) + lead_out[:, None] * (end - points[-1])
-    tangents = np.gradient(points, axis=0)
-    tangents[0], tangents[-1] = ahead * float(np.linalg.norm(tangents[0])), onward * float(np.linalg.norm(tangents[-1]))
-    return points, tangents
-
-
-def _bowed(points, tangents, bows, lift):
-    """A cable core's way in (`_joined`'s points and tangents) bowed along `lift` (unit), each
-    of `bows` ((where along, 0 to 1; how far, m)) a smooth bump at its place, none at the ends."""
-    s = np.linspace(0.0, 1.0, len(points))
-    points, tangents = np.array(points, dtype=float), np.array(tangents, dtype=float)
-    for at, far in bows:
-        at = min(max(at, 0.05), 0.95)
-        t = np.where(s <= at, s / (2.0 * at), 0.5 + (s - at) / (2.0 * (1.0 - at)))
-        rate = np.where(s <= at, 1.0 / (2.0 * at), 1.0 / (2.0 * (1.0 - at)))
-        points += (far * np.sin(math.pi * t) ** 2)[:, None] * lift
-        tangents += (far * 2.0 * math.pi * np.sin(math.pi * t) * np.cos(math.pi * t) * rate)[:, None] * lift
-    return points, tangents
-
-
 def end_note(item):
     """Why a wire's end item is not drawn (its library gone), or that it does not take this
-    wire's conductor, for the Wires column; else None."""
-    if not item.end_key:
+    wire's conductor, for the Wires column; else None (a cable's core: it takes none). Read
+    while the column draws: nothing appended or written (wire_libraries.peek)."""
+    if not item.end_key or cabled(item):
         return None
     name = item.end_key.partition(wire_libraries.SEPARATOR)[2]
-    found = wire_libraries.end(item.end_key)
+    found = wire_libraries.peek(item.end_key, "ends")
     if found is None:
         return f"End \u201c{name}\u201d is not installed: the wire ends cut"
-    fits = found[0]["conductor"]
+    if found is wire_libraries.UNKNOWN:  # (its library not read yet: the next update tells)
+        return None
+    fits = found["conductor"]
     diameter = _conductors.get(_board_key(), {}).get((item.footprint_id, item.pad_id))
     if fits is not None and diameter is not None and not fits[0] - 1e-9 <= diameter <= fits[1] + 1e-9:
         return (f"End \u201c{name}\u201d takes {fits[0] * 1e3:.2f} to {fits[1] * 1e3:.2f} mm conductors; "
@@ -725,10 +877,11 @@ def end_note(item):
 
 
 def look_note(item):
-    """Why a wire's look is not drawn (its library gone), for the Wires column; else None."""
+    """Why a wire's look is not drawn (its library gone), for the Wires column; else None.
+    Read while the column draws: nothing appended or written (wire_libraries.peek)."""
     for kind, attribute in LOOK_KEYS.items():
         key = getattr(item, attribute)
-        if key and wire_libraries.material(key) is None:
+        if key and wire_libraries.peek(key, "looks", kind) is None:
             name = key.partition(wire_libraries.SEPARATOR)[2]
             return f"{kind.capitalize()} look \u201c{name}\u201d is not installed: drawn plain"
     return None
@@ -750,44 +903,9 @@ WALLS_M = {"UL1007": 0.38e-3,  # typical, unverified: check a UL 1007 hook-up wi
            "SILICONE": 0.6e-3}  # typical, unverified: check a silicone hook-up wire datasheet
 BARE_KEY = "wire:bare"  # a bare copper conductor's material (COPPER); a tinned one's is TINNED_KEY
 COPPER_ROUGHNESS = 0.3
-
-# A stranded conductor (Conductor: Stranded): its strands twisted about its centre line in rings
-# (`strand_rings`), the bundle as wide as its strands make it (an AWG gauge's), or the footprint's D.
-# Hook-up wire's strands per AWG gauge, by insulation: (count, one strand's diameter in mm).
-# Typical, unverified: check a UL 1007 datasheet (PVC: 7/30 at 22 AWG) and a silicone wire's (fine
-# 0.08 mm strands: 60 at 22 AWG, 150 at 18 AWG, 252 at 16 AWG)
-STRANDING = {"UL1007": {30: (7, 0.10), 28: (7, 0.127), 26: (7, 0.16), 24: (7, 0.20), 22: (7, 0.254), 20: (7, 0.32),
-                        18: (16, 0.254), 16: (26, 0.254), 14: (41, 0.254), 12: (65, 0.254), 10: (105, 0.254)},
-             "SILICONE": {30: (11, 0.08), 28: (16, 0.08), 26: (30, 0.08), 24: (40, 0.08), 22: (60, 0.08),
-                          20: (100, 0.08), 18: (150, 0.08), 16: (252, 0.08), 14: (400, 0.08), 12: (680, 0.08),
-                          10: (1050, 0.08)}}
-# KiCad's wire pads' wires (KICAD_WIRES, by conductor mm): their cross section (mm²), as KiCad's
-# SolderWire footprints name it; a footprint's wire takes the PVC stranding of the nearest AWG area
-KICAD_AREAS = {0.4: 0.1, 0.48: 0.127, 0.5: 0.15, 0.65: 0.25, 0.9: 0.5, 1.25: 0.75, 1.4: 1.0, 1.7: 1.5, 2.0: 2.0,
-               2.4: 2.5, 3.0: 4.0, 3.5: 6.0}
-LAY_TIMES_D = 12.0  # lay length (one full turn of a strand) over the bundle's diameter: typical, unverified
-STRAND_FILL = 0.96  # of the room each strand has: a hair between strands, so a cut shows each strand's own circle
-ROOM_MARGIN = 0.002  # of a strand radius: the bundle a little wider than its rings need (float32 in the nodes)
-# Where solder wicks, the strands are one round conductor (`_strands`): in and past the hole up to
-# the part side's fillet and this much more, along a flat pad and this much past it
-WICK_MARGIN_M = 0.15e-3
-FLAT_WICK_M = 0.2e-3
-RIDGE_SHARE, RIDGE_MAX_M = 0.1, 12e-6  # a wicked part's helical ridges: this share of a strand's radius, at most
-RIDGE_STRAND_M = 0.12e-3  # finer strands than this leave a wicked part round (their ridges would not show)
-RIDGE_STEPS = 4  # points along a wicked part per ridge it turns past
-# The strands drawn as one tile repeated along the wire (`_strands_group`): at most TILE_MAX_M long, and
-# an eighth of the tightest bend's radius at most (a bend stays smooth), TILE_TURN_DEG of twist a step
-TILE_MAX_M, TILE_MIN_M, TILE_BENDS, TILE_TURN_DEG = 1.0e-3, 0.1e-3, 8.0, 10.0
-TILE_WELD_M = 1e-7  # a tile's strand ends this near the next's are welded: one closed tube each strand
-CORE_SIDES = 16  # the plain core under the outer strands and inside the jacket
-STRANDS_GROUP = "KLS_WireStrands_v3"  # the Geometry Nodes group drawing a stranded conductor (v3: no Cut)
-STRANDS_MODIFIER = "KLS wire strands"
-AXIS, AXIS_START = "kls_axis", "kls_axis_start"  # on a stranded conductor's mesh: each ring's middle, its first point
-AXIS_CUTS = "kls_axis_cuts"  # and the points added between it and the next ring's (a wicked part's ridges)
-STRANDS = False  # Conductor: Stranded greyed out for now (the user, 2026-11-27: the strands need rethinking):
-                 # every conductor drawn solid; the strands' code kept, and tested with this on
-CONDUCTOR_ITEMS = (("STRANDED", "Stranded", "Strands twisted together, as many as the gauge typically has"),
-                   ("SOLID", "Solid", "One solid conductor of the gauge's size"))
+# Conductor: solid only (stranded is parked: the user, 2026-11-27, the strands need rethinking); its
+# number as before, so a saved file's value stays
+CONDUCTOR_ITEMS = (("SOLID", "Solid", "One solid conductor of the gauge's size", 1),)
 
 
 def awg_diameter(gauge):
@@ -802,8 +920,8 @@ GAUGE_ITEMS = (("FOOTPRINT", "Footprint", "The wire the footprint gives: from it
                   gauge) for gauge in AWG_GAUGES))
 INSULATION_ITEMS = (("UL1007", "UL 1007", "PVC hook-up wire: a 0.38 mm wall round an AWG gauge's conductor"),
                     ("SILICONE", "Silicone", "Silicone hook-up wire: a 0.6 mm wall round an AWG gauge's conductor"))
-FINISH_ITEMS = (("TINNED", "Tinned", "Tin over the copper strands"),
-                ("BARE", "Bare copper", "The copper strands bare"))
+FINISH_ITEMS = (("TINNED", "Tinned", "Tin over the copper"),
+                ("BARE", "Bare copper", "The copper bare"))
 COLOUR_ITEMS = (("NET", "From net", "From the pad's net: ground black, supplies red, others in turn", 0),
                 *((name.upper(), name.capitalize(), f"A {name} jacket", number)
                   for number, name in enumerate(COLOURS, start=1)),
@@ -823,7 +941,7 @@ class KILEIDO_PG_wire(bpy.types.PropertyGroup):
         update=_length_changed)
     gauge: bpy.props.EnumProperty(
         name="Gauge", items=GAUGE_ITEMS, default="FOOTPRINT",
-        description="The conductor's size: the footprint's own wire, or an AWG gauge (stranded: its typical strands)",
+        description="The conductor's size: the footprint's own wire, or an AWG gauge",
         update=_length_changed)
     insulation: bpy.props.EnumProperty(
         name="Insulation", items=INSULATION_ITEMS, default="UL1007",
@@ -833,9 +951,8 @@ class KILEIDO_PG_wire(bpy.types.PropertyGroup):
         name="Finish", items=FINISH_ITEMS, default="TINNED", description="The conductor's surface",
         update=_length_changed)
     conductor: bpy.props.EnumProperty(
-        name="Conductor", items=CONDUCTOR_ITEMS, default="SOLID",
-        description="Strands twisted together (an AWG gauge's typical count for its insulation, their bundle a "
-                    "little wider than its solid conductor), or one solid conductor", update=_length_changed)
+        name="Conductor", items=CONDUCTOR_ITEMS, default="SOLID", description="One solid conductor",
+        update=_length_changed)
     colour: bpy.props.EnumProperty(
         name="Colour", items=COLOUR_ITEMS, default="NET", description="The jacket's colour",
         update=_length_changed)
@@ -972,7 +1089,7 @@ WIRE_FIELD = re.compile(r"^\s*kileidoscope\s+wire\s+(?P<pad>\S+)\s*$", re.IGNORE
 AIMED = "kls_aimed"  # on an added wire's settings: its Direction was aimed away from its footprint once
 _FIELD_WORDS = {"pvc": ("insulation", "UL1007"), "ul1007": ("insulation", "UL1007"),
                 "silicone": ("insulation", "SILICONE"), "solid": ("conductor", "SOLID"),
-                "stranded": ("conductor", "STRANDED"), "bare": ("finish", "BARE"), "tinned": ("finish", "TINNED"),
+                "bare": ("finish", "BARE"), "tinned": ("finish", "TINNED"),
                 **{name: ("colour", name.upper()) for name in COLOURS}}
 AREA_REACH = 0.5 * math.log(1.6)  # an area in mm² takes the AWG gauge nearest it, half a step off at most
 _FIELD_NUMBERS = (  # (pattern, kind), in turn: an area's "mm2" before a length's "mm"
@@ -988,8 +1105,7 @@ def parse_field(value):
     """A "KiLeidoscope Wire" field's value: ({setting: value, as KILEIDO_PG_wire holds it},
     the words it does not take). Gauge: "22 AWG" (30 to 10, even), or an area in mm² ("0.5
     mm2": the AWG gauge nearest it); a colour's name or "#rrggbb"; PVC (UL 1007) or silicone;
-    solid or stranded; bare or tinned; a length ("50 mm", "5 cm"); a direction ("90°", "-45
-    deg")."""
+    solid; bare or tinned; a length ("50 mm", "5 cm"); a direction ("90°", "-45 deg")."""
     rest, fixed, unknown = str(value).casefold().replace("ul 1007", "ul1007"), {}, []
 
     def take(found, kind):
@@ -1041,7 +1157,10 @@ def _field(frame, pad_id):
 
 def field_of(item):
     """A wire's KiCad field, for the Wires column: (its name, {setting: value} it fixes, the
-    words it does not take), or None."""
+    words it does not take), or None. None on a plugged housing's wire: its part is fitted, so
+    the field gives no wire (`refresh` lists it) and sets nothing on the housing's."""
+    if item.housing_key:
+        return None
     frame = components.find(components.FRAME, item.footprint_id)
     found = _field(frame, item.pad_id) if frame is not None else None
     return None if found is None else (found[0], *parse_field(found[1]))
@@ -1251,18 +1370,70 @@ def plug_offer():
     return (frame.get("kls_reference", "?"), footprint_id, offers, held) if offers or held else None
 
 
+def _pad_number(value):
+    """A housing's attach Empty's ATTACH as the pad's number KiCad has: text as it is ("A1"), a
+    number as one ("1")."""
+    return value if isinstance(value, str) else str(int(value))
+
+
 def _contacts(collection):
-    """A housing's contacts: {its pad's number (text): where its wire leaves it, in the
-    footprint's frame (numpy (3,))}."""
-    return {str(int(obj[wire_libraries.ATTACH])): np.array(_world(obj))[:3, 3] for obj in collection.all_objects
+    """A housing's contacts: {its pad's number (text: "1", "A1"): where its wire leaves it, in
+    the footprint's frame (numpy (3,))}."""
+    return {_pad_number(obj[wire_libraries.ATTACH]): np.array(_world(obj))[:3, 3] for obj in collection.all_objects
             if obj.get(wire_libraries.ATTACH) is not None}
+
+
+def _aims(collection):
+    """An aimed housing's contacts (wire_libraries API 7): {its pad's number: the way its wire
+    leaves it, its attach Empty's +Y in the footprint's frame (numpy (3,), unit)}."""
+    found = {}
+    for obj in collection.all_objects:
+        if obj.get(wire_libraries.ATTACH) is not None:
+            way = np.array(_world(obj))[:3, 1]
+            found[_pad_number(obj[wire_libraries.ATTACH])] = way / max(float(np.linalg.norm(way)), 1e-12)
+    return found
+
+
+def _mouth(collection):
+    """A housing's cable's mouth (wire_libraries MOUTH, API 7): its Empty's place in the
+    footprint's frame (numpy 4x4: +Y the cable's way on, +Z up, X across, unit and square), or
+    None without one."""
+    obj = next((obj for obj in collection.all_objects if obj.get(wire_libraries.MOUTH) is not None), None)
+    if obj is None:
+        return None
+    place = np.array(_world(obj))
+    ahead = place[:3, 1] / max(float(np.linalg.norm(place[:3, 1])), 1e-12)
+    up = place[:3, 2] - ahead * float(place[:3, 2] @ ahead)
+    if np.linalg.norm(up) < 1e-9:  # (its +Z along its +Y: the footprint's up, or its -Y)
+        up = np.array((0.0, 0.0, 1.0)) if abs(ahead[2]) < 0.99 else np.array((0.0, -1.0, 0.0))
+        up = up - ahead * float(up @ ahead)
+    up /= np.linalg.norm(up)
+    place[:3, 0], place[:3, 1], place[:3, 2] = np.cross(ahead, up), ahead, up
+    return place
+
+
+def _mouth_of(footprint_id):
+    """The mouth of the housing plugged onto footprint `footprint_id` (`_mouth`), or None."""
+    key = plugged(footprint_id)
+    found = wire_libraries.housing(key) if key else None
+    return _mouth(found[1]) if found is not None else None
+
+
+def _level_heading(way, otherwise):
+    """The Direction (radians, counter-clockwise from the frame's -Y) a way (numpy (3,)) heads
+    along the board; `otherwise` when it heads straight up or down."""
+    if math.hypot(way[0], way[1]) < 1e-6 * max(float(np.linalg.norm(way)), 1e-12):
+        return otherwise
+    return math.atan2(float(way[0]), -float(way[1]))
 
 
 def plug(footprint_id, key):
     """Plug housing `key` onto footprint `footprint_id`: each pad it has a contact for gets a
     wire from there (its settings marked with the housing), heading across the contacts' row
     (the way a flat cable bends), into the housing's own cable when it names one, its Length
-    PLUG_FAN_MM past its bend; then the wires again. False when it cannot."""
+    PLUG_FAN_MM past its bend; then the wires again. False when it cannot. An aimed housing's
+    (wire_libraries API 7): heading on the way its contact's points along the board; into its
+    cable through its mouth: the cable's way out, Length from its contact to the mouth."""
     frame = components.find(components.FRAME, footprint_id)
     found = wire_libraries.housing(key) if frame is not None and frame.get("kls_pads") is not None else None
     if found is None:
@@ -1280,12 +1451,24 @@ def plug(footprint_id, key):
         held = next((found for found in wire_libraries.cables() if found[0] == wanted), None)
         if held is not None:
             cable, outside = wanted, held[3]["outside"]
+    opening = _mouth(collection)  # (wire_libraries API 7: contacts aimed, a mouth its cable starts at)
+    aims = _aims(collection) if entry.get("aimed") or opening is not None else {}
     for pad_id in pads:
         item = setting(footprint_id, pad_id, create=True)
         item.housing_key, item.cable_key, item.added = key, cable, False
+        way, length_mm = across, round(_plug_length(outside) * 1e3 + PLUG_FAN_MM, 1)
+        aim = aims.get(pads[pad_id])
+        if opening is not None and cable:  # into its cable at the mouth: the cable's way out, Length to the mouth
+            way = _level_heading(opening[:3, 1], across)
+            length_mm = round(float(np.linalg.norm(opening[:3, 3] - contacts[pads[pad_id]])) * 1e3, 1)
+        elif aim is not None:  # out along its contact's way, on the way that heads along the board
+            way = _level_heading(aim, across)
+            onward = np.array((math.sin(way), -math.cos(way), 0.0))
+            turn = math.acos(min(max(float(aim @ onward), -1.0), 1.0))
+            length_mm = round(_plug_length(outside, turn) * 1e3 + PLUG_FAN_MM, 1)
         if not item.get(AIMED):
-            item["direction"], item[AIMED] = round(across, 6), 1  # (IDProperties: no update)
-        item["length_mm"] = round(_plug_length(outside) * 1e3 + PLUG_FAN_MM, 1)
+            item["direction"], item[AIMED] = round(way, 6), 1  # (IDProperties: no update)
+        item["length_mm"] = length_mm
         item["kls_sized"] = 1
     for _ in each_loaded():
         refresh()
@@ -1569,10 +1752,6 @@ def refresh():
                               parse_field(found[1])[0] if found is not None else None)
             if shape[0] == "through":  # the drill fit (`fit_note`)
                 fits[(frame["kls_id"], pad_id)] = (choice["diameter"], min(drill["kls_drill_size"]))
-            if shape[0] == "through" and choice["strands"] is not None:  # how far up the solder wicks
-                if layer not in outlines:
-                    outlines[layer] = _outlines(layer)
-                choice["wick"] = _wick(outlines[layer].get(pad_id), drill, choice["diameter"])
             sequence += choice.pop("sequenced")
             jobs.append((frame, pad_id, str(number), str(net), shape, choice))
             wanted.update(((frame["kls_id"], pad_id, CONDUCTOR), (frame["kls_id"], pad_id, JACKET)))
@@ -1590,13 +1769,15 @@ def refresh():
             continue
         entry, collection = found
         contacts, pads, first = _contacts(collection), frame["kls_pads"], True
+        # aimed (or with a mouth: wire_libraries API 7): each wire out along its contact's way, its shape says
+        aims = _aims(collection) if entry.get("aimed") or _mouth(collection) is not None else {}
         for pad_id in sorted(pads, key=lambda pad: _number_order(pads[pad][0])):
             number, net = pads[pad_id]
             at = contacts.get(str(number))
             if at is None:
                 continue
             shape = ("plug", *(round(float(value), 9) for value in at), round(entry["strip"], 9),
-                     round(entry["jacket"], 9))
+                     round(entry["jacket"], 9), *(round(float(value), 9) for value in aims.get(str(number), ())))
             size = (entry["conductor"], entry["outside"])
             choice = _choices(frame, pad_id, str(net), sequence, size, _plug_length(size[1]))
             if first:  # the housing: placed with its first pad's wire
@@ -1776,8 +1957,7 @@ def _choices(frame, pad_id, net, sequence, size, route, fixed=None):
     the defaults: the footprint's wire (`size`: conductor diameter, jacket outside, m), the
     colour its net gives (`sequence`: how many wires before it took one of SEQUENCE), and
     its route (`route`, m) and DEFAULT_RUN_MM long, tinned. An AWG gauge sizes the conductor
-    (awg_diameter; stranded, its strands' bundle: STRANDING, `bundle_size`) and the jacket
-    round it (its insulation's wall, WALLS_M). A KiCad field's settings (`fixed`:
+    (awg_diameter) and the jacket round it (its insulation's wall, WALLS_M). A KiCad field's settings (`fixed`:
     `parse_field`'s) win over the wire's own. {"diameter",
     "outside", "colour" (a COLOURS name, or "#rrggbb" for a custom one), "length" (m),
     "finish" ("tinned" or "bare"), "jacket_look", "conductor_look" (a wire library's look's
@@ -1795,11 +1975,7 @@ def _choices(frame, pad_id, net, sequence, size, route, fixed=None):
     (diameter, outside), colour, finish = size[:2], from_net, "tinned"
     if item is not None:
         if item.gauge != "FOOTPRINT":
-            gauge = int(item.gauge[3:])
-            diameter = awg_diameter(gauge)
-            if STRANDS and item.conductor == "STRANDED":  # its strands' bundle, a little wider than a solid one
-                count, strand = STRANDING[item.insulation][gauge]
-                diameter = strand * 1e-3 * bundle_size(count)
+            diameter = awg_diameter(int(item.gauge[3:]))
             outside = diameter + 2.0 * WALLS_M[item.insulation]
         if item.colour == "CUSTOM":
             colour = _hex(item.custom_colour)
@@ -1809,8 +1985,8 @@ def _choices(frame, pad_id, net, sequence, size, route, fixed=None):
     direction = round(item.direction, 6) if item is not None else 0.0
     looks = {}  # a look's material, by its name in this file (read again: a new name, the wire built again)
     for kind, attribute in LOOK_KEYS.items():
-        found = wire_libraries.material(getattr(item, attribute)) if item is not None and getattr(item, attribute) \
-            else None
+        found = wire_libraries.material(getattr(item, attribute), kind) if item is not None \
+            and getattr(item, attribute) else None
         if found is not None:
             looks[f"{kind}_look"] = found.name
     ending = {}  # an end item: its collection by its name in this file (read again: built again), where the
@@ -1821,7 +1997,7 @@ def _choices(frame, pad_id, net, sequence, size, route, fixed=None):
                          "jacket": round(entry["jacket"], 9)}
     return {**looks, **ending, "diameter": round(diameter, 9), "outside": round(outside, 9), "colour": colour,
             "length": round(length, 9), "finish": finish, "sequenced": int(from_net not in ("red", "black")),
-            **({"direction": direction} if direction else {}), **_conductor_choice(frame, item, diameter)}
+            **({"direction": direction} if direction else {})}
 
 
 def _hex(srgb):
@@ -1840,21 +2016,27 @@ def _outlines(layer):
 
 
 def _number_order(number):
-    """Pads in their numbers' order: 1, 2, ..., 10, then the others by name."""
+    """Pads in their numbers' order: 1, 2, ..., 10, then the others by name, the numbers in a
+    name read as numbers (A1, A2, ..., A12, B1, ...: a cable's core n is the n-th wire)."""
     number = str(number)
-    return (0, int(number), "") if number.isdigit() else (1, 0, number)
+    if number.isdigit():
+        return 0, int(number), (), ""
+    parts = re.split(r"(\d+)", number)  # (text, digits, text, ...: each place one kind, so they compare)
+    return 1, 0, tuple(int(part) if index % 2 else part for index, part in enumerate(parts)), number
 
 
-def _wire(frame, pad_id, number, inputs, keyed=None):
+def _wire(frame, pad_id, number, inputs, keyed):
     """One pad's wire, from `inputs`: (VERSION, its shape, its choice). The shape: ("through",
-    its pad in the frame, the board's thickness, strain-relief holes) or ("flat", its pad's
-    middle across, far and near end along the frame's Y). The choice (`_choices`): a dict of
+    its pad in the frame, the board's thickness, strain-relief holes), ("flat", its pad's
+    middle across, far and near end along the frame's Y) or ("plug", its housing contact's
+    attach point, how far its conductor runs on past its jacket, its jacket down in the
+    housing, an aimed contact's way). The choice (`_choices`): a dict of
     named settings, "diameter", "outside", "colour" (a COLOURS name or a custom colour's
     key), "length", "finish" ("tinned" or "bare"), and whatever a feature adds. Built again
     only when they changed or its meshes were emptied (a snapshot clears what it did not
-    touch). True when built. `keyed`: what to tell a change by, when not all of `inputs` (a
-    bent wire's Length: its path's)."""
-    key = hashlib.sha1(json.dumps(keyed or inputs, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    touch). True when built. `keyed`: what to tell a change by (`inputs`, a bent wire's Length
+    and a pair's end left out: `_keyed`)."""
+    key = hashlib.sha1(json.dumps(keyed, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     footprint_id = frame["kls_id"]
     cable = inputs[2].get("cable") or {}
     names = (CONDUCTOR, JACKET)
@@ -1863,10 +2045,17 @@ def _wire(frame, pad_id, number, inputs, keyed=None):
     ends = _end_objects(footprint_id, pad_id)
     models = _placed_objects(footprint_id, pad_id, MODEL)
     housings = _placed_objects(footprint_id, pad_id, HOUSING)
+
+    def expected(held, name):  # a library item's placed objects as wanted: one a shaped object of its collection
+        collection = bpy.data.collections.get(name) if held else None
+        return sum(source.type in SHAPED_TYPES for source in collection.all_objects) if collection is not None else 0
+
+    ending, housing = inputs[2].get("end"), inputs[2].get("housing")
     if (all(obj is not None and obj.get(KEY) == key and len(obj.data.vertices) for obj in pieces)
-            and all(obj.get(KEY) == key for obj in ends) and bool(ends) == ("end" in inputs[2])
-            and all(obj.get(KEY) == key for obj in models) and bool(models) == ("model" in cable)
-            and all(obj.get(KEY) == key for obj in housings) and bool(housings) == ("housing" in inputs[2])):
+            and all(obj.get(KEY) == key for obj in (*ends, *models, *housings))
+            and len(ends) == expected(ending, (ending or {}).get("collection"))
+            and len(models) == expected("model" in cable, cable.get("collection"))
+            and len(housings) == expected(housing, (housing or {}).get("collection"))):
         for obj, piece in zip(pieces, names):
             components.rename(obj, components.wire_name(reference, number, piece))  # a renumbered part
             board.touched.add(obj.name)
@@ -1924,8 +2113,6 @@ def _wire(frame, pad_id, number, inputs, keyed=None):
         obj[PLUG] = int(shape[0] == "plug")  # from a housing's contact: no joint (solder._parts)
         obj["kls_side"] = frame.get("kls_side", "top")
         obj["kls_role"] = solder.CONTACTS if piece == CONDUCTOR else JACKET_ROLE
-        if piece == CONDUCTOR:  # stranded: this mesh is the bundle's outline, the strands drawn on it
-            _strands(obj, choice, material, shape[0], strip)
         components.attach(obj, frame, Matrix.Identity(4))
         components.rename(obj, name)
         focus.wire_focus(obj)  # never cut; its jacket see-through with Transparent jackets
@@ -1967,8 +2154,10 @@ def _bend_line(shape, choice):
 
 
 def _bend_up(jobs, twisted, wanted):
-    """Bend by hand (wire_paths): each plain wire and twisted pair (no end item, no cable)
-    takes "bend" in its choice: its path's owner (the wire; a pair's first), where the path
+    """Bend by hand (wire_paths): a cable's path (ROUTE, on its first core's wire) and its
+    cores' ways in (`_core_up`); each other wire and twisted pair (but a twisted pair with an
+    end item: its tubes, `_wire`) takes "bend" in its choice: its path's owner (the wire; a
+    pair's first), where the path
     starts ("anchor", in its own footprint's frame) and the wire's "offset" from it there
     (a pair's), "turns" a metre, "step", "lead" (its length before the path) and "factor"
     (its length along the path per metre of path). Its path made, kept or stretched to its
@@ -1991,9 +2180,8 @@ def _bend_up(jobs, twisted, wanted):
         partner[first], partner[second] = second, first
     for index, (frame, pad_id, number, _net, shape, choice) in enumerate(jobs):
         other = partner.get(index)
-        stranded = choice.get("strands") is not None or (other is not None and jobs[other][5].get("strands") is not None)
-        if "cable" in choice or stranded or (other is not None and ("end" in choice or "end" in jobs[other][5])):
-            continue  # (a cable's core: above; stranded, a twisted pair with an end item: drawn as before)
+        if "cable" in choice or (other is not None and ("end" in choice or "end" in jobs[other][5])):
+            continue  # (a cable's core: above; a twisted pair with an end item: its tubes, `_wire`)
         if other is not None and other < index:
             continue  # (made with its pair's first)
         wires_here = [index] if other is None else [index, other]
@@ -2050,7 +2238,7 @@ def _core_up(frame, pad_id, number, shape, choice, wanted):
     twist = cable.get("twist")
     owner = [frame["kls_id"], pad_id]
     if twist is None:
-        lift = np.array(cable.get("up", (0.0, 0.0, 1.0)))
+        lift = np.array(cable["up"])
         between = []
         for at, far in sorted(cable.get("over", ())):  # (the bows: a point there, raised or lowered)
             points, _ = _joined(start, ahead, to, toward, 64)
@@ -2075,11 +2263,10 @@ def _core_up(frame, pad_id, number, shape, choice, wanted):
                       "plated": _plated(shape, choice), "ease": round(ease, 9),
                       "finish": [round(float(value), 9) for value in to], "finish_radius": round(radius, 9),
                       "sync": 0}  # (its Length is where its cable starts, not its way in)
-    if "owner" in cable:  # on through the cable along its path, at its place in it
-        twist_on = cable["place"][4]
-        choice["bend"]["route"] = {"owner": cable["owner"], "up": cable["up"], "place": cable["place"],
-                                   "short": CORE_SHORT_M, "step": round(min(wire_paths.STEP_M, 1.0 / (
-                                       twist_on * TWIST_STEPS)) if twist_on > 1e-9 else wire_paths.STEP_M, 9)}
+    twist_on = cable["place"][4]  # on through the cable along its path, at its place in it
+    choice["bend"]["route"] = {"owner": cable["owner"], "up": cable["up"], "place": cable["place"],
+                               "short": CORE_SHORT_M, "step": round(min(wire_paths.STEP_M, 1.0 / (
+                                   twist_on * TWIST_STEPS)) if twist_on > 1e-9 else wire_paths.STEP_M, 9)}
     if mine:
         wire_paths.ensure_shape(frame, pad_id, frame.get("kls_reference", ""), number, controls)
         wanted.add((frame["kls_id"], pad_id, wire_paths.PATH))
@@ -2132,8 +2319,6 @@ def _bent_wire(frame, pad_id, number, choice, key, line, kind):
         obj[PLUG] = int(kind == "plug")  # from a housing's contact: no joint (solder._parts)
         obj["kls_side"] = frame.get("kls_side", "top")
         obj["kls_role"] = solder.CONTACTS if piece == CONDUCTOR else JACKET_ROLE
-        if piece == CONDUCTOR:
-            _strands(obj, {**choice, "strands": None}, material, kind, strip)  # (solid: no strands modifier)
         components.attach(obj, frame, Matrix.Identity(4))
         components.rename(obj, name)
         focus.wire_focus(obj)
@@ -2186,7 +2371,7 @@ def _hook_bend(footprint_id, pad_id, choice):
 
 def _hook_model(footprint_id, pad_id, cable):
     """A cable model's placed objects (`_place_model`), every update: their Geometry Nodes'
-    "Path" the cable's path (Bend by hand; else empty: straight), "Length" its length."""
+    "Path" the cable's path (wire_paths.ROUTE, bent by hand), "Length" its length."""
     route = wire_paths.find(footprint_id, pad_id, wire_paths.ROUTE) if cable.get("route") else None
     length = wire_paths.length_of(route) if route is not None else cable["length"]
     for obj in _placed_objects(footprint_id, pad_id, MODEL):
@@ -2232,9 +2417,11 @@ def _end_up(frame, pad_id, number, choice):
             components.attach(obj, frame, Matrix.Identity(4))
             focus.wire_focus(obj)
             placed.append(obj)
+    wire = components.find(components.WIRE, footprint_id, pad_id, CONDUCTOR)
+    key = wire.get(KEY, "") if wire is not None else ""  # the wire's: `_wire` keeps its end item with it
     for index, obj in enumerate(placed):
         wire_paths.hook_along(obj, path, bend["anchor"], (0.0, 0.0, 1.0), 1e3)  # (past its end: at its end)
-        obj[KEY] = choice.get("end_key", obj.get(KEY, ""))
+        obj[KEY] = key
         components.rename(obj, components.wire_name(reference, number, f"{END} {index + 1}"))
         set_visible(obj, True)
         obj[CUT_AWAY] = 0
@@ -2259,7 +2446,7 @@ def _along_up(frame, pad_id, number, choice, wanted):
         path = wire_paths.find(footprint_id, pad_id, wire_paths.ROUTE)
         model = np.array(cable["model"]).reshape(4, 4)
         anchor, up = model[:3, 3], model[:3, 2]
-    elif bend is not None and bend["owner"] == [footprint_id, pad_id]:
+    elif bend is not None and bend["owner"] == [footprint_id, pad_id] and not cable:  # (a core's way in: none)
         path, anchor = wire_paths.find(footprint_id, pad_id), bend["anchor"]
     found = wire_libraries.along_item(item.along_key) if item is not None and item.along_key and path else None
     placed = _placed_objects(footprint_id, pad_id, ALONG)
@@ -2268,7 +2455,8 @@ def _along_up(frame, pad_id, number, choice, wanted):
             bpy.data.objects.remove(obj)
         return
     entry, collection = found
-    if any(obj.get(KEY) != item.along_key for obj in placed) or not placed:
+    if any(obj.get(KEY) != item.along_key or obj.get(END_SOURCE) != collection.name for obj in placed) or not placed:
+        # (another item, or its library's file saved again: its collection read anew, `_append_collection`)
         for obj in placed:
             bpy.data.objects.remove(obj)
         sources = [source for source in collection.all_objects if source.type in SHAPED_TYPES]
@@ -2325,7 +2513,8 @@ def _end_objects(footprint_id, pad_id):
 
 
 def _placed_objects(footprint_id, pad_id, piece):
-    """A wire's placed objects of a library's (an end item's: END, a cable model's: MODEL), in order."""
+    """A wire's placed objects of a library's (an end item's: END, a cable model's: MODEL, a
+    housing's: HOUSING, an along item's: ALONG), in order."""
     found = [obj for obj in board.collection.all_objects
              if obj.get(FOOTPRINT) == footprint_id and obj.get(PAD) == pad_id and obj.get(PIECE) == piece]
     return sorted(found, key=lambda obj: obj.get("kls_wire_end_index", 0))
@@ -2351,9 +2540,9 @@ def _place_model(frame, pad_id, reference, number, key, cable):
         obj["kileido_owned"] = 1
         obj[FOOTPRINT], obj[PAD], obj[PIECE], obj[KEY] = footprint_id, pad_id, MODEL, key
         obj[END_SOURCE], obj["kls_wire_end_index"] = collection.name, index
-        core = obj.get(wire_libraries.CORE)
-        if core is not None and 1 <= int(core) <= len(cable["tints"]):
-            obj[wire_libraries.COLOUR_ATTRIBUTE] = cable["tints"][int(core) - 1]
+        core = wire_libraries.core_number(obj.get(wire_libraries.CORE))  # (None: none, or not a number, logged)
+        if core is not None and 1 <= core <= len(cable["tints"]):
+            obj[wire_libraries.COLOUR_ATTRIBUTE] = cable["tints"][core - 1]
         for modifier in obj.modifiers:
             group = modifier.node_group if modifier.type == "NODES" else None
             if group is not None and any(item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name == "Length"
@@ -2427,7 +2616,8 @@ def _place_end(frame, pad_id, reference, number, key, ending, points, tangents):
         board.touched.add(obj.name)
 
 
-SHAPED_TYPES = ("MESH", "CURVE", "SURFACE", "META", "FONT")  # what of an end item's collection is placed
+SHAPED_TYPES = ("MESH", "CURVE", "SURFACE", "META", "FONT")  # what of a library item's collection is placed
+# (an end item's, a cable model's, a housing's, an along item's)
 
 
 def _trimmed(points, tangents, by):
@@ -2503,13 +2693,40 @@ def _moved(matrix, points, tangents):
     return points @ matrix[:3, :3].T + matrix[:3, 3], tangents @ matrix[:3, :3].T
 
 
+def _untwisted(lead, choice):
+    """A plugged housing's wire's way up (`lead`, `_lead`'s) run on straight `choice`'s
+    "untwist" (m) the way it heads at its end: a twisted pair's two side by side from their
+    contacts before they come together (`_cable_up`, wire_libraries API 9). Then a split
+    pair's wire (`choice`'s "dip": `_dip_up`) moves "by" (its frame, m) over "over" (m on)
+    in a smooth S, heading the same way again at its end. Without them, as is."""
+    run, dip = choice.get("untwist", 0.0), choice.get("dip")
+    if run <= 0.0 and dip is None:
+        return lead
+    way = lead["tangents"][-1] / np.linalg.norm(lead["tangents"][-1])
+    if run > 0.0:
+        lead = {**lead, "points": np.vstack((lead["points"], lead["points"][-1] + way * run)),
+                "tangents": np.vstack((lead["tangents"], way)), "length": lead["length"] + run}
+    if dip is None:
+        return lead
+    u = np.arange(1, DIP_STEPS + 1) / DIP_STEPS
+    step, slope, _ = _smooth(u)
+    by, over = np.array(dip["by"], dtype=float), dip["over"]
+    points = lead["points"][-1] + np.outer(u * over, way) + np.outer(step, by)
+    tangents = way * over + np.outer(slope, by)
+    tangents /= np.linalg.norm(tangents, axis=1)[:, None]
+    along = float(np.linalg.norm(np.diff(np.vstack((lead["points"][-1:], points)), axis=0), axis=1).sum())
+    return {**lead, "points": np.vstack((lead["points"], points)), "tangents": np.vstack((lead["tangents"], tangents)),
+            "length": lead["length"] + along}
+
+
 def _lead(shape, choice):
     """A wire's way up to its straight, in its footprint's frame (metres; z from the part
     side's face, away from the board), as Direction turns it (`choice`'s "direction").
 
     A through wire: its route (`_route`) from the pad, heading for KiCad's +Y (the frame's
     -Y); turned, a plain one turns about its hole's axis. A plugged housing's: its way up out
-    of the housing (`_plug_route`), turned about its contact's axis. A flat wire: its stripped end lying
+    of the housing (`_plug_route`), turned about its contact's axis; an aimed housing's, out
+    along its contact's way (`_aimed_lead`). A flat wire: its stripped end lying
     along the pad on a film of solder, from FLAT_TIP of the pad's length short of its far end
     (along the frame's Y) to its near end, then up the ramp (`_ramp`) to lie on the board.
     A strain relief's way is fixed by its holes, a flat wire's by its pad: turned, each runs
@@ -2518,7 +2735,10 @@ def _lead(shape, choice):
     {"points", "tangents" (unit), "strip": the index where the jacket starts, "length": how
     long it is as Length counts it (a through wire from the board's face, a flat wire from
     its pad's near end, a housing's from where it leaves the housing), "heading": the 4x4 matrix (numpy) taking the frame its straight runs
-    along -Y in (where it runs at Direction 0) into the footprint's}."""
+    along -Y in (where it runs at Direction 0) into the footprint's}. A housing's twisted pair's
+    wire runs on straight past its end, a split pair's then over or under (`_untwisted`)."""
+    if shape[0] == "plug" and len(shape) > 6:  # (its contact's way given: wire_libraries API 7)
+        return _untwisted(_aimed_lead(shape, choice), choice)
     angle, diameter, outside = choice.get("direction", 0.0), choice["diameter"], choice["outside"]
     if shape[0] == "flat":
         _, px, far, near = shape
@@ -2545,7 +2765,8 @@ def _lead(shape, choice):
     if pivot is not None or abs(angle) < 1e-9:  # about the hole's axis (none: no turn)
         heading = _turn(angle, pivot or (px, 0.0))
         points, tangents = _moved(heading, points, tangents)
-        return {"points": points, "tangents": tangents, "strip": strip, "length": length, "heading": heading}
+        return _untwisted({"points": points, "tangents": tangents, "strip": strip, "length": length,
+                           "heading": heading}, choice)
     radius = BEND_TIMES_OD * outside  # on the level: round a centre beside the way it heads (-Y)
     count = max(1, math.ceil(BEND_STEPS * abs(angle) / (0.5 * math.pi)))
     centre = points[-1, :2] + (math.copysign(radius, angle), 0.0)
@@ -2553,8 +2774,8 @@ def _lead(shape, choice):
             for step in range(1, count + 1)]
     points = np.vstack((points, *(moved for moved, _ in bend)))
     tangents = np.vstack((tangents, *(onward for _, onward in bend)))
-    return {"points": points, "tangents": tangents, "strip": strip, "length": length + radius * abs(angle),
-            "heading": _turn(angle, points[-1])}
+    return _untwisted({"points": points, "tangents": tangents, "strip": strip, "length": length + radius * abs(angle),
+                       "heading": _turn(angle, points[-1])}, choice)
 
 
 def _centre_line(shape, choice):
@@ -2564,17 +2785,6 @@ def _centre_line(shape, choice):
     way keeps it and ends in a MIN_RUN_M straight). (points, unit tangents (a pair's: not
     unit), the index where the jacket starts)."""
     lead = _lead(shape, choice)
-    cable = choice.get("cable")
-    if cable is not None:  # a cable's core: on from its way up into its core's attach point in the model
-        ahead = lead["heading"][:3, :3] @ np.array((0.0, -1.0, 0.0))
-        if "twist" in cable:  # twisting with its pair's other core on the way in
-            tail, onward = _twisted_in(lead["points"][-1], ahead, np.array(cable["to"]), np.array(cable["toward"]),
-                                       cable["twist"], choice["outside"])
-        else:
-            tail, onward = _joined(lead["points"][-1], ahead, np.array(cable["to"]), np.array(cable["toward"]))
-        if cable.get("over"):  # passing another core: over or under it (`_bows`)
-            tail, onward = _bowed(tail, onward, cable["over"], np.array(cable["up"]))
-        return np.vstack((lead["points"], tail[1:])), np.vstack((lead["tangents"], onward[1:])), lead["strip"]
     heading, remaining = lead["heading"], choice["length"] - lead["length"]
     end = np.linalg.solve(heading, np.append(lead["points"][-1], 1.0))[:3]  # in the straight's own frame
     if choice.get("pair") is None:
@@ -2585,7 +2795,7 @@ def _centre_line(shape, choice):
     return np.vstack((lead["points"], tail)), np.vstack((lead["tangents"], onward)), lead["strip"]
 
 
-def _joined(start, ahead, end, onward, count=CABLE_STEPS):
+def _joined(start, ahead, end, onward, count):
     """A smooth way from `start` heading `ahead` to `end` heading `onward` (unit vectors): a
     cubic Hermite curve, its handles as long as the gap. (points (count + 1, 3), tangents)."""
     span = float(np.linalg.norm(end - start))
@@ -2628,7 +2838,7 @@ def _route(thickness, outside, reliefs):
     return np.array(points), np.array(tangents)
 
 
-def _plug_route(top, into, outside, sunk=0.0):
+def _plug_route(top, into, outside, sunk):
     """A plugged housing's wire's way up to its straight, in its plane (as `_route`'s): from
     its conductor's tip `into` below where its jacket starts, `sunk` down in the housing, up
     out of the housing's back (`top`: its attach point's height), RISE_M on straight up, then
@@ -2644,10 +2854,62 @@ def _plug_route(top, into, outside, sunk=0.0):
     return np.array(points), np.array(tangents)
 
 
-def _plug_length(outside):
+def _plug_length(outside, turn=0.5 * math.pi):
     """How long a plugged housing's wire's way up (`_plug_route`) is, from where it leaves the
-    housing (m)."""
-    return RISE_M + 0.5 * math.pi * BEND_TIMES_OD * outside
+    housing (m); an aimed housing's (`_aimed_lead`), its bend `turn` (radians) round."""
+    return RISE_M + turn * BEND_TIMES_OD * outside
+
+
+def _rotation(axis, angle):
+    """A turn by `angle` (radians, right-handed) about unit `axis`: a 3x3 matrix (numpy)."""
+    x, y, z = (float(value) for value in axis)
+    cross = np.array(((0.0, -z, y), (z, 0.0, -x), (-y, x, 0.0)))
+    return (math.cos(angle) * np.identity(3) + math.sin(angle) * cross
+            + (1.0 - math.cos(angle)) * np.outer(axis, axis))
+
+
+def _aimed_lead(shape, choice):
+    """`_lead` for an aimed housing's wire (wire_libraries API 7; `shape`: "plug", its attach
+    point, how far its conductor runs on past its jacket, its jacket down in the housing, then
+    its attach Empty's +Y): from its conductor's tip in the housing, out along that way. Into its
+    cable through the housing's mouth (`choice`'s "mouth"), no more: `_cable_up` takes it on
+    into its core's place there (no rise, no bend, Direction not used; Length 0 here). Else
+    RISE_M on that way, then a bend of BEND_TIMES_OD x its outside to run level where
+    Direction heads it (none when it already does)."""
+    _, px, py, pz, into, sunk, *way = shape
+    at, ahead = np.array((px, py, pz)), np.array(way, dtype=float)
+    ahead /= np.linalg.norm(ahead)
+    if choice.get("mouth"):  # (its heading: -Y its way on, +Z as near the footprint's up as it can be)
+        sunk = max(sunk, 1e-4)  # (the jacket two points at least)
+        points = np.array((at - ahead * (sunk + max(into, 1e-4)), at - ahead * sunk, at))
+        up = np.array((0.0, 0.0, 1.0)) if abs(ahead[2]) < 0.99 else np.array((0.0, 1.0, 0.0))
+        up -= ahead * float(up @ ahead)
+        up /= np.linalg.norm(up)
+        heading = np.identity(4)
+        heading[:3, 0], heading[:3, 1], heading[:3, 2], heading[:3, 3] = np.cross(-ahead, up), -ahead, up, at
+        return {"points": points, "tangents": np.tile(ahead, (len(points), 1)), "strip": 1, "length": 0.0,
+                "heading": heading}
+    points = [at - ahead * (sunk + max(into, 1e-4)), at - ahead * sunk, *((at,) if sunk > 1e-9 else ()),
+              at + ahead * RISE_M]
+    tangents = [ahead] * len(points)
+    angle, radius = choice.get("direction", 0.0), BEND_TIMES_OD * choice["outside"]
+    onward = np.array((math.sin(angle), -math.cos(angle), 0.0))
+    turn = math.acos(min(max(float(ahead @ onward), -1.0), 1.0))
+    if turn > 1e-6:  # round a centre beside its way, towards where Direction heads
+        axis = np.cross(ahead, onward)
+        if np.linalg.norm(axis) < 1e-9:  # (heading straight back: a level turn)
+            axis = np.array((0.0, 0.0, 1.0))
+        axis /= np.linalg.norm(axis)
+        rise = points[-1]
+        centre = rise + radius * np.cross(axis, ahead)
+        count = max(1, math.ceil(BEND_STEPS * turn / (0.5 * math.pi)))
+        for step in range(1, count + 1):
+            rotation = _rotation(axis, turn * step / count)
+            points.append(centre + rotation @ (rise - centre))
+            tangents.append(rotation @ ahead)
+    points = np.array(points)
+    return {"points": points, "tangents": np.array(tangents), "strip": 1,
+            "length": _plug_length(choice["outside"], turn), "heading": _turn(angle, points[-1])}
 
 
 def _route_length(thickness, outside, reliefs):
@@ -2860,8 +3122,8 @@ def _tube(points, tangents, radius, inner=0.0):
     """A closed tube of SIDES about the path, square to it at each point, capped at both
     ends, its faces turned outward: (vertices (n, 3), faces, smooth per face). Its rings turn
     with the path as little as it does (`_rings`), in or out of its plane. `inner`: a hollow
-    tube's inside radius (a jacket round its conductor: its ends are rings, so a cut shows
-    the conductor's own section, not the jacket's end crossing it)."""
+    tube's inside radius (a jacket round its conductor: its ends are rings, the conductor
+    showing inside)."""
     angles = 2.0 * math.pi * np.arange(SIDES) / SIDES
     frames = [(point, np.cos(angles)[:, None] * u + np.sin(angles)[:, None] * np.cross(tangent, u))
               for point, tangent, u in zip(points, *_rings(points, tangents))]
@@ -2913,8 +3175,8 @@ def _follow_cut_here(state):
             pieces.setdefault((obj[FOOTPRINT], obj.get(PAD)), []).append(obj)
     for wire in pieces.values():
         removed = on and all(_beyond(obj, origin, normal) for obj in wire)
-        for obj in wire:
-            if bool(obj.get(CUT_AWAY)) != removed:
+        for obj in wire:  # (cut away but shown again since: a path, which every update shows, wire_paths.ensure_shape)
+            if bool(obj.get(CUT_AWAY)) != removed or (removed and not obj.hide_render):
                 obj[CUT_AWAY] = int(removed)
                 set_visible(obj, not removed)
 
@@ -2964,14 +3226,10 @@ def repaint():
 
 def _surface(key, material):
     """A wire material's surface for the colour mode now: a conductor, tinned or bare, is
-    metal. No section: set_surface links the surface straight to the first stage, so a
-    section a wire material from before had is left aside, and goes."""
+    metal."""
     jacket = key.startswith("wire:jacket:")
     materials.set_surface(material, board.color_mode == "REALISTIC", 0.0 if jacket else 1.0,
                           JACKET_ROUGHNESS if jacket else COPPER_ROUGHNESS if key == BARE_KEY else TIN_ROUGHNESS)
-    old = material.node_tree.nodes.get(cut.SECTION_INSIDE)
-    if old is not None:
-        material.node_tree.nodes.remove(old)
 
 
 def _material(key, name, colour):
@@ -2982,7 +3240,6 @@ def _material(key, name, colour):
     if material is None:
         material = materials.make(name, colour)
         board.materials[key] = material
-    cut.remove_from(material)  # (a wire material from before took the cut's stage)
     focus.make_steady(material)  # X-ray, and Transparent jackets for a jacket; never the cut (focus.WHOLE)
     materials.paint(material, colour)
     _surface(key, material)
@@ -2993,9 +3250,9 @@ LOOK_PREFIX = "wire:look:"  # board.materials: a look's material (X-ray takes it
 
 
 def _drop_unused_ends():
-    """End items' collections (wire_libraries.end) no placed object on any board comes from
-    any more go, with what of theirs nothing else uses: an End changed, its library gone, its
-    file read anew."""
+    """Library items' collections (wire_libraries.END: an end item's, a cable's, an along
+    item's, a housing's) no placed object on any board comes from any more go, with what of
+    theirs nothing else uses: an item changed, its library gone, its file read anew."""
     used = {obj.get(END_SOURCE) for obj in bpy.data.objects if obj.get(END_SOURCE)}
     for collection in [held for held in bpy.data.collections
                        if wire_libraries.END in held and held.name not in used]:
@@ -3033,7 +3290,6 @@ def _look_material(name):
     material = bpy.data.materials.get(name) if name else None
     if material is not None:
         board.materials[LOOK_PREFIX + material.name] = material
-        cut.remove_from(material)
     return material
 
 
@@ -3112,357 +3368,3 @@ def _stripe(material, base, stripe):
     colour_in["A_Color"].default_value = (*shading.srgb_to_linear(base), 1.0)
     colour_in["B_Color"].default_value = (*shading.srgb_to_linear(stripe), 1.0)
     _surface(next(key for key, held in board.materials.items() if held == material), material)
-
-
-# --- Stranded conductors ---------------------------------------------------------------------
-
-def footprint_gauge(frame, diameter):
-    """The AWG gauge whose area is nearest that of KiCad's footprint's wire (for its
-    stranding): as its name gives it (SolderWire-0.5sqmm: 0.5 mm²), else a wire pad's wire's
-    (KICAD_AREAS), else a solid conductor of `diameter` (m)."""
-    name = str(frame.get("kls_library_id", "")).rpartition(":")[2]
-    found = SOLDER_WIRE.match(name)
-    area = float(found["area"]) if found else KICAD_AREAS.get(round(diameter * 1e3, 2),
-                                                              math.pi / 4 * (diameter * 1e3) ** 2)
-    return min(AWG_GAUGES, key=lambda gauge: abs(math.log(area / (math.pi / 4 * (awg_diameter(gauge) * 1e3) ** 2))))
-
-
-def _conductor_choice(frame, item, diameter):
-    """A wire's conductor, for `_choices`: {"conductor": "stranded" or "solid", "strands":
-    (count, a strand's diameter (m), lay length (m), STRANDS_GROUP) for a stranded one, else
-    None}. An AWG gauge's: its insulation's STRANDING (`diameter`: their bundle); the
-    footprint's wire: the PVC stranding of the nearest AWG area (`footprint_gauge`), its
-    strands as fine as fill its D (`diameter`). Laid LAY_TIMES_D its diameter."""
-    if not STRANDS or (item is not None and item.conductor == "SOLID"):  # (STRANDS: greyed out for now)
-        return {"conductor": "solid", "strands": None}
-    if item is not None and item.gauge != "FOOTPRINT":
-        count = STRANDING[item.insulation][int(item.gauge[3:])][0]
-    else:
-        count = STRANDING["UL1007"][footprint_gauge(frame, diameter)][0]
-    return {"conductor": "stranded", "strands": (count, round(diameter / bundle_size(count), 9),
-                                                 round(LAY_TIMES_D * diameter, 9), STRANDS_GROUP)}
-
-
-def _room(rho):
-    """How many strands a ring holds whose centres lie `rho` strand radii from the middle,
-    each two radii from the next: as many as fit round it; one at the middle (a ring smaller
-    than a strand); none past it. `_strands_group` counts alike."""
-    if rho >= 1.0 - 1e-6:
-        return int(math.pi / math.asin(min(1.0 / rho, 1.0)) + 1e-3)
-    return 1 if rho > -1e-6 else 0
-
-
-def strand_rings(count, outside):
-    """How `count` strands lie in a bundle `outside` strand radii in radius: [(strands, radius
-    of their centres in strand radii)] per ring from the outside in, each two strand radii
-    inside the last and as full as it can be, the innermost holding what is left (spread
-    evenly round it), as `_strands_group` lays them."""
-    rings, left, ring = [], count, 0
-    while left > 0 and outside - 1.0 - 2.0 * ring > -1e-6:
-        rho = outside - 1.0 - 2.0 * ring
-        held = min(_room(rho), left)
-        if held:
-            rings.append((held, rho if rho >= 1.0 - 1e-6 else 0.0))
-            left -= held
-        ring += 1
-    return rings
-
-
-@functools.lru_cache(maxsize=None)
-def bundle_size(count):
-    """The bundle's outside radius in strand radii (its diameter in strand diameters) for
-    `count` strands: the smallest, in steps of 0.005, whose rings (`strand_rings`) hold them
-    all, and ROOM_MARGIN more."""
-    outside = 1.0
-    while sum(_room(outside - 1.0 - 2.0 * ring) for ring in range(int(0.5 * outside + 1.5))) < count:
-        outside += 0.005
-    return round(outside + ROOM_MARGIN, 6)
-
-
-def _wick(outline, drill, diameter):
-    """How far above the part side's face solder wicks up a stranded wire in a hole (m): to
-    the top of the part side's fillet as the through-hole solder makes it (solder._hole:
-    PART_SIDE_CLIMB of the pad's narrowest width round the pin, MAX_THT_CLIMB_M at most), and
-    WICK_MARGIN_M more. `outline`: the pad's on that side (`_outlines`), or None."""
-    width = solder.MIN_FILLET_M
-    if outline is not None:
-        ring, matrix = outline
-        corners = np.array([tuple(matrix @ Vector((x, y, 0.0)))[:2] for x, y in ring])
-        centre = np.array(drill.location[:2])
-        along = np.roll(corners, -1, axis=0) - corners
-        at = np.clip(((centre - corners) * along).sum(axis=1) / np.maximum((along ** 2).sum(axis=1), 1e-30), 0.0, 1.0)
-        reach = float(np.linalg.norm(corners + at[:, None] * along - centre, axis=1).min())
-        width = max(reach - 0.5 * diameter, solder.MIN_FILLET_M)
-    return round(min(solder.PART_SIDE_CLIMB * width, solder.MAX_THT_CLIMB_M) + WICK_MARGIN_M, 9)
-
-
-def _rise_to(points, along, height):
-    """How far along the centre line (`points`, `along`: their distance from its start) it
-    first reaches `height` (its frame's z); its whole length if never."""
-    for index in range(len(points) - 1):
-        low, high = points[index, 2], points[index + 1, 2]
-        if high >= height > low or low >= height:
-            share = 0.0 if low >= height else (height - low) / (high - low)
-            return float(along[index] + share * (along[index + 1] - along[index]))
-    return float(along[-1])
-
-
-def _strands(obj, choice, material, kind, strip):
-    """A conductor's strands (`choice`'s "strands"), drawn by a Geometry Nodes modifier
-    (`_strands_group`) in place of its mesh: that stays the bundle's round outline, never drawn,
-    what the solder takes as the pin (solder._shape reads a mesh as it is, not what its
-    modifiers make). Along it, from its tip:
-
-    - where solder wicks between the strands (`kind` "through": in and past the hole, up to
-      `choice`'s "wick" over the part side's face; "flat": along the pad and FLAT_WICK_M on),
-      and the whole stripped end of a tinned one: one round conductor, with faint ridges
-      where its outer strands lie (RIDGE_SHARE; none for fine strands), in tin;
-    - a bare one's stripped end past that, up to the jacket (`strip`: the index of the path
-      point where it starts): the outer ring of strands round a plain core;
-    - inside the jacket: the plain core.
-
-    The centre line comes from the mesh's rings
-    (`_tube`'s, SIDES each): each ring's middle on its first point (AXIS, AXIS_START), and how
-    many points to add before the next along the wicked part (AXIS_CUTS: its ridges turn
-    smoothly). A solid conductor: the modifier gone, the mesh drawn as it is."""
-    modifier = obj.modifiers.get(STRANDS_MODIFIER)
-    if choice.get("strands") is None:
-        if modifier is not None:
-            obj.modifiers.remove(modifier)
-        return
-    count, strand, lay, _ = choice["strands"]
-    radius = 0.5 * choice["diameter"]
-    mesh = obj.data
-    co = np.empty(len(mesh.vertices) * 3, np.float64)
-    mesh.vertices.foreach_get("co", co)
-    middles = co.reshape(-1, SIDES, 3).mean(axis=1)
-    steps = np.linalg.norm(np.diff(middles, axis=0), axis=1)
-    along = np.concatenate(([0.0], np.cumsum(steps)))
-    covered = float(along[min(strip, len(along) - 1)])  # where the jacket starts
-    if choice["finish"] == "tinned":
-        wicked = covered
-    elif kind == "flat":
-        wicked = min(float(along[1]) + FLAT_WICK_M, covered)  # the path's second point: the pad's near end
-    else:
-        wicked = min(_rise_to(middles, along, choice.get("wick", 0.0)), covered)
-    outer = strand_rings(count, radius / (0.5 * strand))[0][0]
-    flutes = outer if strand >= RIDGE_STRAND_M and count > 1 else 0
-    if flutes:  # the wicked part in steps of a RIDGE_STEPS-th of a ridge's turn
-        step = lay / (RIDGE_STEPS * flutes)
-        cuts = np.where(along[:-1] < wicked, np.maximum(np.ceil(steps / step) - 1, 0), 0)
-    else:
-        cuts = np.zeros(len(steps))
-    # the tile: at most an eighth of the tightest bend's radius past the wicked part
-    ahead = np.diff(middles, axis=0) / np.maximum(steps, 1e-30)[:, None]
-    turns = np.arccos(np.clip((ahead[:-1] * ahead[1:]).sum(axis=1), -1.0, 1.0))
-    bends = 0.5 * (steps[:-1] + steps[1:]) / np.maximum(turns, 1e-9)
-    past = bends[along[1:-1] > wicked - 1e-9]
-    tile = float(np.clip((past.min() if len(past) else np.inf) / TILE_BENDS, TILE_MIN_M, TILE_MAX_M))
-    mesh.attributes.new(AXIS, "FLOAT_VECTOR", "POINT").data.foreach_set(
-        "vector", np.repeat(middles, SIDES, axis=0).ravel())
-    mesh.attributes.new(AXIS_START, "BOOLEAN", "POINT").data.foreach_set(
-        "value", (np.arange(len(co) // 3) % SIDES == 0).tolist())
-    mesh.attributes.new(AXIS_CUTS, "INT", "POINT").data.foreach_set(
-        "value", np.repeat(np.append(cuts, 0).astype(np.int32), SIDES))
-    if modifier is None:
-        modifier = obj.modifiers.new(STRANDS_MODIFIER, "NODES")
-    group = _strands_group()
-    modifier.node_group = group
-    for socket, value in (
-            ("Material", material), ("Tin", _material_tinned()), ("Radius", radius), ("Strand", 0.5 * strand),
-            ("Count", count), ("Lay", lay), ("Solid", wicked), ("Strip", covered), ("Tile", tile),
-            ("Steps", max(2, math.ceil(math.degrees(2.0 * math.pi * tile / lay) / TILE_TURN_DEG) + 1)),
-            ("Sides", 12 if strand >= 0.2e-3 else 8 if strand >= 0.1e-3 else 6), ("Flutes", flutes),
-            ("Ridge", min(RIDGE_SHARE * 0.5 * strand, RIDGE_MAX_M) if flutes else 0.0),
-            ("Profile", max(24, 4 * flutes))):
-        nodes.modifier_input(modifier, group, socket, value)
-
-
-HELD, CENTRE, RING = "kls_strands_held", "kls_strands_centre", "kls_strands_ring"  # on the rings, in the group
-
-
-def _strands_group():
-    """The Geometry Nodes group (STRANDS_GROUP) drawing a stranded conductor (`_strands`).
-
-    Its centre line: the mesh's AXIS points in order, AXIS_CUTS more after each. The strands
-    lie in rings from the outside in (`strand_rings`: Count strands of radius Strand in a
-    bundle of Radius), each strand STRAND_FILL of its room. They are one tile repeated: a piece
-    Tile long, each strand a tube along a helix turning once each Lay (Steps points along it,
-    Sides round it), laid end to end along z from Solid to Strip, each
-    turned on as far as the helix has by then, the last shortened to end with the span; their
-    ends welded (TILE_WELD_M) into one closed tube a strand, capped at the span's ends, then
-    bent onto the line (z: how far along it; x: where its normal points), so a bend stays
-    smooth. Only the outer ring, round a plain core (CORE_SIDES) from Solid to the end.
-    From the tip to Solid: one round conductor (Profile points round), Flutes shallow grooves
-    Ridge deep where its outer strands meet, turning with them, in Tin."""
-    group = bpy.data.node_groups.get(STRANDS_GROUP)
-    if group is not None:
-        return group
-    group = bpy.data.node_groups.new(STRANDS_GROUP, "GeometryNodeTree")
-    for socket, kind in (("Geometry", "Geometry"), ("Material", "Material"), ("Tin", "Material"),
-                         ("Radius", "Float"), ("Strand", "Float"), ("Count", "Int"), ("Lay", "Float"),
-                         ("Solid", "Float"), ("Strip", "Float"), ("Tile", "Float"), ("Steps", "Int"),
-                         ("Sides", "Int"), ("Flutes", "Int"), ("Ridge", "Float"), ("Profile", "Int")):
-        group.interface.new_socket(name=socket, in_out="INPUT", socket_type=f"NodeSocket{kind}")
-    group.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
-    tree, links = group.nodes, group.links
-    source, sink = tree.new("NodeGroupInput"), tree.new("NodeGroupOutput")
-    get = source.outputs
-
-    def put(value, socket):
-        if isinstance(value, bpy.types.NodeSocket):
-            links.new(value, socket)
-        else:
-            socket.default_value = value
-
-    def new(kind, inputs=(), **properties):  # a node: its properties first (they decide its sockets)
-        made = tree.new(kind)
-        for name, value in properties.items():
-            setattr(made, name, value)
-        for name, value in dict(inputs).items():
-            put(value, made.inputs[name])
-        return made
-
-    def op(operation, *values, clamp=False):
-        made = new("ShaderNodeMath", operation=operation, use_clamp=clamp)
-        for socket, value in zip(made.inputs, values):
-            put(value, socket)
-        return made.outputs[0]
-
-    def named(attribute, kind="FLOAT"):
-        return new("GeometryNodeInputNamedAttribute", {"Name": attribute}, data_type=kind).outputs["Attribute"]
-
-    def xyz(x=0.0, y=0.0, z=0.0):
-        return new("ShaderNodeCombineXYZ", {"X": x, "Y": y, "Z": z}).outputs["Vector"]
-
-    def either(condition, true, false=None, kind="GEOMETRY"):
-        made = new("GeometryNodeSwitch", input_type=kind)
-        put(condition, made.inputs["Switch"])
-        put(true, made.inputs["True"])
-        if false is not None:
-            put(false, made.inputs["False"])
-        return made.outputs[0]
-
-    def swept(curve, profile, scale, material, caps=True):  # tubes, capped flat, their sides smooth
-        made = new("GeometryNodeCurveToMesh", {"Curve": curve, "Profile Curve": profile, "Scale": scale,
-                                               "Fill Caps": caps}).outputs["Mesh"]
-        sides = op("LESS_THAN", tree.new("GeometryNodeInputMeshFaceNeighbors").outputs["Vertex Count"], 4.5)
-        made = new("GeometryNodeSetShadeSmooth", {"Mesh": made, "Shade Smooth": sides}).outputs["Mesh"]
-        return new("GeometryNodeSetMaterial", {"Geometry": made, "Material": material}).outputs["Geometry"]
-
-    index = tree.new("GeometryNodeInputIndex").outputs["Index"]
-    along = tree.new("GeometryNodeSplineParameter").outputs["Length"]
-    turn = op("DIVIDE", 2.0 * math.pi, get["Lay"])  # the helix's turn per metre
-    # The centre line
-    points = new("GeometryNodeMeshToPoints", {"Mesh": get["Geometry"], "Selection": named(AXIS_START, "BOOLEAN"),
-                                               "Position": named(AXIS, "FLOAT_VECTOR")})
-    line = new("GeometryNodePointsToCurves", {"Points": points.outputs["Points"], "Weight": index})
-    line = new("GeometryNodeSubdivideCurve", {"Curve": line.outputs["Curves"],
-                                              "Cuts": named(AXIS_CUTS, "INT")}).outputs["Curve"]
-    total = new("GeometryNodeCurveLength", {"Curve": line}).outputs["Length"]
-
-    # The wicked part: one round conductor, its ridges turning with the strands
-    wicked = new("GeometryNodeTrimCurve", {"Curve": line, 4: 0.0, 5: get["Solid"]}, mode="LENGTH").outputs["Curve"]
-    wicked = new("GeometryNodeSetCurveTilt", {"Curve": wicked, "Tilt": op("MULTIPLY", along, turn)}).outputs["Curve"]
-    rim = new("GeometryNodeCurvePrimitiveCircle", {"Resolution": get["Profile"], "Radius": 1.0}, mode="RADIUS")
-    position = tree.new("GeometryNodeInputPosition").outputs["Position"]
-    split = new("ShaderNodeSeparateXYZ", {"Vector": position})
-    groove = op("MULTIPLY", op("SUBTRACT", 1.0, op("COSINE", op("MULTIPLY", op(
-        "ARCTAN2", split.outputs["Y"], split.outputs["X"]), get["Flutes"]))), 0.5)  # 0 on a strand, 1 between two
-    depth = op("SUBTRACT", 1.0, op("MULTIPLY", groove, op("DIVIDE", get["Ridge"], get["Radius"])))
-    rim = new("GeometryNodeSetPosition", {"Geometry": rim.outputs["Curve"], "Position": new(
-        "ShaderNodeVectorMath", {0: position, 3: depth}, operation="SCALE").outputs["Vector"]})
-    solid = either(op("GREATER_THAN", get["Solid"], 1e-7), swept(wicked, rim.outputs["Geometry"], get["Radius"],
-                                                                 get["Tin"]))
-
-    # The plain core, from the wicked part on, under the outer strands
-    rest = new("GeometryNodeTrimCurve", {"Curve": line, 4: get["Solid"], 5: total}, mode="LENGTH").outputs["Curve"]
-    core = new("GeometryNodeCurvePrimitiveCircle", {"Resolution": CORE_SIDES, "Radius": op(
-        "MAXIMUM", op("SUBTRACT", get["Radius"], get["Strand"]), op("MULTIPLY", get["Radius"], 0.5))}, mode="RADIUS")
-    shown = op("GREATER_THAN", op("SUBTRACT", total, get["Solid"]), 1e-7)
-    core = either(shown, swept(rest, core.outputs["Curve"], 1.0, get["Material"]))
-
-    # The strands' section: rings from the outside in (as `strand_rings`), each as full as it can be
-    size = op("DIVIDE", get["Radius"], get["Strand"])  # the bundle's outside in strand radii
-    rings = new("GeometryNodePoints", {"Count": op("FLOOR", op("MULTIPLY_ADD", size, 0.5, 1.5))})
-    rho = op("MULTIPLY_ADD", index, -2.0, op("SUBTRACT", size, 1.0))
-    round_ = op("GREATER_THAN", rho, 1.0 - 1e-6)
-    fits = op("FLOOR", op("ADD", op("DIVIDE", math.pi, op("ARCSINE", op("MINIMUM", op("DIVIDE", 1.0, rho), 1.0))),
-                          1e-3))
-    room = op("MULTIPLY_ADD", round_, fits, op("MULTIPLY", op("GREATER_THAN", rho, -1e-6), op("SUBTRACT", 1.0, round_)))
-    before = new("GeometryNodeAccumulateField", {"Value": room}, data_type="FLOAT", domain="POINT").outputs["Trailing"]
-    held = op("MAXIMUM", op("MINIMUM", op("SUBTRACT", get["Count"], before), room), 0.0)
-    stored = rings.outputs["Points"]
-    for attribute, value in ((HELD, held), (CENTRE, op("MULTIPLY", op("MULTIPLY", rho, round_), get["Strand"])),
-                             (RING, index)):
-        stored = new("GeometryNodeStoreNamedAttribute", {"Geometry": stored, "Name": attribute, "Value": value},
-                     data_type="FLOAT", domain="POINT").outputs["Geometry"]
-    drawn = op("LESS_THAN", index, 0.5)  # the outer ring
-    strands = new("GeometryNodeDuplicateElements", {"Geometry": stored, "Selection": drawn, "Amount": named(HELD)},
-                  domain="POINT")
-    angle = op("MULTIPLY_ADD", op("DIVIDE", strands.outputs["Duplicate Index"], named(HELD)), 2.0 * math.pi,
-               op("MULTIPLY", op("DIVIDE", math.pi, named(HELD)), op("FLOORED_MODULO", named(RING), 2.0)))
-    centres = new("GeometryNodeSetPosition", {"Geometry": strands.outputs["Geometry"], "Position": xyz(
-        op("MULTIPLY", op("COSINE", angle), named(CENTRE)), op("MULTIPLY", op("SINE", angle), named(CENTRE)))})
-    circle = new("GeometryNodeCurvePrimitiveCircle", {"Resolution": get["Sides"], "Radius": op(
-        "MULTIPLY", get["Strand"], STRAND_FILL)}, mode="RADIUS")
-    section = new("GeometryNodeInstanceOnPoints", {"Points": centres.outputs["Geometry"],
-                                                   "Instance": circle.outputs["Curve"]})
-    section = new("GeometryNodeRealizeInstances", {"Geometry": section.outputs["Instances"]}).outputs["Geometry"]
-
-    # The tile: a piece of the strands Tile long along z, open; a first one capped at its start,
-    # a last one at its end, a single one at both
-    piece = new("GeometryNodeCurvePrimitiveLine", {"Start": (0.0, 0.0, 0.0), "End": xyz(z=get["Tile"])},
-                mode="POINTS")
-    piece = new("GeometryNodeResampleCurve", {"Curve": piece.outputs["Curve"], "Mode": "Count",
-                                              "Count": get["Steps"]})
-    piece = new("GeometryNodeSetCurveNormal", {"Curve": piece.outputs["Curve"], "Mode": "Free",
-                                               "Normal": (1.0, 0.0, 0.0)})
-    piece = new("GeometryNodeSetCurveTilt", {"Curve": piece.outputs["Curve"], "Tilt": op("MULTIPLY", along, turn)})
-    capped = swept(piece.outputs["Curve"], section, 1.0, get["Material"])
-    cap = op("GREATER_THAN", tree.new("GeometryNodeInputMeshFaceNeighbors").outputs["Vertex Count"], 4.5)
-    high = op("GREATER_THAN", new("ShaderNodeSeparateXYZ", {"Vector": position}).outputs["Z"],
-              op("MULTIPLY", get["Tile"], 0.5))  # (a face's position: its middle)
-    kinds = (swept(piece.outputs["Curve"], section, 1.0, get["Material"], caps=False),
-             new("GeometryNodeDeleteGeometry", {"Geometry": capped, "Selection": op("MULTIPLY", cap, high)},
-                 domain="FACE", mode="ONLY_FACE").outputs["Geometry"],
-             new("GeometryNodeDeleteGeometry", {"Geometry": capped, "Selection": op(
-                 "MULTIPLY", cap, op("SUBTRACT", 1.0, high))}, domain="FACE", mode="ONLY_FACE").outputs["Geometry"],
-             capped)  # by `which`: open, the first, the last, both
-
-    # Laid every Tile along z from Solid on, turned on with the helix, the last shortened to end with the
-    # span; their joints welded, then the whole bent onto the line (x where its normal points)
-    end = get["Strip"]
-    span = op("SUBTRACT", end, get["Solid"])
-    count = op("MULTIPLY", op("CEIL", op("DIVIDE", span, get["Tile"])), op("GREATER_THAN", span, 1e-7))
-    at = op("MULTIPLY_ADD", index, get["Tile"], get["Solid"])
-    spots = new("GeometryNodePoints", {"Count": count, "Position": xyz(z=at)})
-    which = op("ADD", op("COMPARE", index, 0.0, 0.5), op("MULTIPLY", op("COMPARE", index, op(
-        "SUBTRACT", count, 1.0), 0.5), 2.0))  # 0 open, 1 the first, 2 the last, 3 both
-    twist = new("FunctionNodeAxisAngleToRotation", {"Axis": (0.0, 0.0, 1.0), "Angle": op("MULTIPLY", at, turn)})
-    stretch = xyz(1.0, 1.0, op("DIVIDE", op("SUBTRACT", op("MINIMUM", op("ADD", at, get["Tile"]), end), at),
-                               get["Tile"]))
-    laid = tree.new("GeometryNodeJoinGeometry")
-    for number, kind in enumerate(kinds):
-        placed = new("GeometryNodeInstanceOnPoints", {
-            "Points": spots.outputs["Points"], "Selection": op("COMPARE", which, float(number), 0.5),
-            "Instance": kind, "Rotation": twist.outputs["Rotation"], "Scale": stretch})
-        links.new(placed.outputs["Instances"], laid.inputs["Geometry"])
-    laid = new("GeometryNodeRealizeInstances", {"Geometry": laid.outputs["Geometry"]}).outputs["Geometry"]
-    laid = new("GeometryNodeMergeByDistance", {"Geometry": laid, "Distance": TILE_WELD_M}).outputs["Geometry"]
-    sample = new("GeometryNodeSampleCurve", {"Curves": line, 3: new(
-        "ShaderNodeSeparateXYZ", {"Vector": position}).outputs["Z"]}, mode="LENGTH")
-    split = new("ShaderNodeSeparateXYZ", {"Vector": position})
-    across = new("ShaderNodeVectorMath", {0: sample.outputs["Tangent"], 1: sample.outputs["Normal"]},
-                 operation="CROSS_PRODUCT").outputs["Vector"]
-    bent = new("ShaderNodeVectorMath", {0: sample.outputs["Normal"], 3: split.outputs["X"]}, operation="SCALE")
-    bent = new("ShaderNodeVectorMath", {0: bent.outputs["Vector"], 1: sample.outputs["Position"]}, operation="ADD")
-    bent = new("ShaderNodeVectorMath", {0: across, 1: split.outputs["Y"], 2: bent.outputs["Vector"]},
-               operation="MULTIPLY_ADD")
-    strands = new("GeometryNodeSetPosition", {"Geometry": laid, "Position": bent.outputs["Vector"]})
-
-    joined = tree.new("GeometryNodeJoinGeometry")
-    for part in (solid, core, strands.outputs["Geometry"]):
-        links.new(part, joined.inputs["Geometry"])
-    links.new(joined.outputs["Geometry"], sink.inputs["Geometry"])
-    return group

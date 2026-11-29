@@ -170,7 +170,7 @@ def main():
     found = pieces()
     look = material(found[("J1", "1", "jacket")])
     assert look.get("kls_wire_look") == PVC and look == material(found[("J1", "2", "jacket")])
-    assert base_colour_linked(look) and focus.STEADY_NODE in look.node_tree.nodes  # X-ray, Transparent cases
+    assert base_colour_linked(look) and focus.STEADY_NODE in look.node_tree.nodes  # X-ray, Transparent jackets
     for number, colour in (("1", "red"), ("2", "black")):
         tint = found[("J1", number, "jacket")][wire_libraries.COLOUR_ATTRIBUTE]
         assert np.allclose(tuple(tint), (*shading.srgb_to_linear(wires.COLOURS[colour]), 1.0)), (number, tuple(tint))

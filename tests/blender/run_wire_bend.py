@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, cut, kicad_cli, pick, solder, state, wire_paths, wires  # noqa: E402
+from kileido import apply, cut, kicad_cli, pick, solder, state, wire_libraries, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -72,6 +72,7 @@ def main():
     folder = Path(tempfile.mkdtemp(prefix="kls_wire_bend_"))
     kicad_cli.cache_root = lambda: folder / "cache" / "exports"  # never the user's settings or My wires
     kileido.register()
+    wire_libraries.set_my_wires_folder(folder / "my-wires")
     scene = bpy.context.scene
     scene.kileido_show_solder = True
     scene.kileido_solder_reflowed = True
@@ -169,6 +170,19 @@ def main():
         mattered |= away != lead_away
         assert all(obj.hide_get() == away for obj in two), (flip, away)
     assert mattered  # (judged by its lead alone, it would have been hidden)
+    # all it draws on the removed side: hidden, its path too, and so through the next update
+    bpy.data.objects[cut.PLANE].location.x = drawn_world[:, 0].max() + 1e-3
+    for flip in (False, True):
+        scene.kileido_cut_flip = flip
+        bpy.context.view_layer.update()
+        if cut.plane_state()[2][0] < 0.0:  # (the removed side towards -X: all of it)
+            break
+    cut.push()
+    path = wire_paths.find(two[0][wires.FOOTPRINT], two[0][wires.PAD])
+    assert all(obj.hide_get() for obj in (*two, path)), [obj.name for obj in (*two, path) if not obj.hide_get()]
+    wire_libraries.refresh_all()
+    assert all(obj.hide_get() and obj.hide_render for obj in (*two, path)), [obj.name for obj in (*two, path)
+                                                                              if not obj.hide_get()]
     scene.kileido_cut_flip = False
     scene.kileido_cut = False
     assert not any(obj.hide_get() for obj in two)

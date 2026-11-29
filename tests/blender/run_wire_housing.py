@@ -208,6 +208,12 @@ def main():
     core = next(obj for obj in pieces()[("J9", "1", wires.MODEL)] if obj.get(wire_libraries.CORE) == 2)
     assert np.allclose(core[wire_libraries.COLOUR_ATTRIBUTE], tinted("blue"), atol=1e-5)
     assert solder.last_build("THT")["joints"] == joints
+    # a KiLeidoscope Wire field on the fitted header: no wire of its own, nothing set (or shown
+    # locked) on the housing's
+    fields = dict(j9.get("kls_fields", {}))
+    j9["kls_fields"] = {**fields, "KiLeidoscope Wire 1": "22 AWG red"}
+    assert all(wires.field_of(item) is None for item in items)
+    j9["kls_fields"] = fields
     wires.unplug(j9["kls_id"])
     assert not any(key[0] == "J9" for key in pieces())
 
@@ -220,6 +226,7 @@ def main():
     offer = wires.plug_offer()
     assert offer is not None and offer[2] == [] and offer[3] == PLAIN, offer
     print("KLS_WIRE_HOUSING_OK")
+    kileido.unregister()
 
 
 main()

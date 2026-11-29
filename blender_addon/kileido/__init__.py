@@ -1085,7 +1085,7 @@ def _draw_collisions(layout):
 
 
 def _draw_wires(layout, scene):
-    """The Wires column: the wires' own switches (Transparent jackets, Bend by hand), the
+    """The Wires column: the wires' own switch (Transparent jackets), the
     clicked pad (`_draw_clicked_pad`) and KiCad fields that give no wire (wires.field_notes);
     then every wire on the board on a line of its own, and the settings of the one chosen
     (wires.chosen: clicked in the view, or its line here) in a box (`_draw_wire`)."""
@@ -1132,7 +1132,7 @@ def _draw_wire(layout, scene, label, item):
     """One wire's settings, in a box: Gauge, Colour (a picker beside a custom one), Cable (its
     length when cabled), Direction, Twist with (and Twists per cm while it twists), Length,
     End, Along (with Bend by hand); then, folded under More, Insulation (an AWG gauge's),
-    Finish, Conductor (while Stranded can be chosen), its looks and Save look. A gauge too
+    Finish, its looks and Save look. A gauge too
     thick for its hole in red, with why (wires.fit_note); what a KiCad field sets
     (wires.field_of) as its text, not to be changed here; rows that cannot change now left
     out. An added wire's header has its X (Remove)."""
@@ -1158,9 +1158,11 @@ def _draw_wire(layout, scene, label, item):
             *((("cable_length_mm", "Cable length (mm)"),) if cabled else ()), ("direction", "Direction"),
             *wires.pair_rows(item), ("length_mm", "Length (mm)"), ("end", "End"), *wires.along_rows(item)]
     more = [*((("insulation", "Insulation"),) if gauge_awg and not cabled else ()), ("finish", "Finish"),
-            *((("conductor", "Conductor"),) if wires.STRANDS else ()), *wires.look_rows(item)]
-    if cabled:  # the cable's: its gauge, insulation and pairing
-        main = [row for row in main if row[0] not in ("gauge", "twist_with", "twists_per_cm")]
+            *wires.look_rows(item)]
+    if cabled:  # the cable's: its gauge, insulation and pairing; its cores end in it (no End), and
+        #         run its first core's way (Direction on that one only)
+        main = [row for row in main if row[0] not in ("gauge", "twist_with", "twists_per_cm", "end")
+                and (row[0] != "direction" or wires.steers(item))]
     _draw_wire_rows(box.column(align=True), item, main, fixed, too_thick)
     notes = [(too_thick, "ERROR"), (wires.twist_note(item), "INFO"), (wires.look_note(item), "ERROR"),
              (wires.end_note(item), "ERROR"), (wires.cable_note(item), "INFO" if cabled else "ERROR"),
@@ -2423,11 +2425,6 @@ def _properties():
             update=lambda self, context: _see_through_update()),
         "kileido_wire_more": BoolProperty(
             name="More", default=False, description="The chosen wire's other settings: insulation, finish, looks"),
-        "kileido_wires_bendable": BoolProperty(
-            name="Bend by hand", default=False,
-            description="A trial: each wire (a twisted pair: both) runs on along a curve of its own past its "
-                        "lead, to shape with Blender's tools: click the wire, Tab, move the curve's points",
-            update=lambda self, context: wires._length_changed(None, context)),
         "kileido_wires_see_through_amount": FloatProperty(
             name="Transparency", default=0.85, min=0.0, max=1.0, subtype="FACTOR",
             description="How far Transparent jackets fades the jackets: 1 leaves nothing of them, lower keeps more"),

@@ -10,6 +10,7 @@ blender --background --factory-startup --python tests/blender/run_wire_along.py
 
 import json
 import math
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -234,6 +235,16 @@ def main():
     one.along_mm = 30.0
     check_sleeve(pieces()[("J1", "1", wires.ALONG)], route, 30e-3)
     assert solder.last_build("THT")["joints"] == joints
+    assert wires.along_rows(setting("J1", "2")) == ()  # (not on the second core's short way in)
+    # its library's file saved again: the sleeve read anew, placed from the new copy
+    held = pieces()[("J1", "1", wires.ALONG)][0][wires.END_SOURCE]
+    saved = (folder / "along.blend").stat().st_mtime_ns + 1_000_000_000
+    os.utime(folder / "along.blend", ns=(saved, saved))
+    wire_libraries.refresh_all()
+    anew = next(collection.name for collection in bpy.data.collections
+                if collection.get(wire_libraries.END) == SLEEVE and collection.get(wire_libraries.KIND) == "along")
+    assert anew != held and all(obj[wires.END_SOURCE] == anew for obj in pieces()[("J1", "1", wires.ALONG)])
+    check_sleeve(pieces()[("J1", "1", wires.ALONG)], route, 30e-3)
 
     # Along None: no along items; the model still along its path
     for item in (setting("J1", "1"), setting("J2")):

@@ -17,7 +17,7 @@ Transparency overlap stays on: without it each faded object writes
 depth, and a faint part hid the faded board layers behind it as a dark blob.
 Unfocused materials go back to dithered, as before.
 
-A library part's materials (parts.py) are STEADY: one stage ("KLS_Steady_v1") does X-ray's fade and
+A library part's materials (parts.py) are STEADY: one stage (STEADY_GROUP) does X-ray's fade and
 the cut plane's clip for them, stays in them, and they stay dithered. Switching X-ray mode
 or the cut plane then changes only values, never their shaders: the parts' big shaders
 took 30 to 70 s to compile again on each switch. One stage rather than the two others get
@@ -39,7 +39,9 @@ switch, Transparent jackets (the Wires tab's), fades every wire's jacket (and an
 case) by its own slider (WIRE_SEE_THROUGH_AMOUNT: the stage takes it for a WHOLE object). How far the cases fade is
 the switch's slider, Transparency (1: nothing of the case left), which the stage reads from the
 scene itself (a View Layer attribute): keyframed, it animates in the viewport and in
-renders with no Python running per frame.
+renders with no Python running per frame. A housing plugged onto a selected part opens with
+it (`plug_kept`): all of it but its case and cover stays, its wires' conductors and its
+cable's drain, as the part's own insides do.
 """
 
 import bpy
@@ -64,6 +66,9 @@ FOCUS = "kls_focus"  # on an object: (KEEP, SEE_THROUGH, WHOLE), what the steady
 # object attribute, not two, as Eevee reads at most eight per material and a part's own may need most
 OPENED = ("insides", "contacts", "cover", "light", "field")  # what of a selected library part stays: all but its case
 WIRE = "kls_wire_fp_id"  # on a wire's objects (wires.py, solder.WIRE_FOOTPRINT): never cut, its jacket see-through
+WIRE_PIECE, PLUGGED = "kls_wire_piece", "housing"  # wires.PIECE, wires.HOUSING: a plugged housing's placed objects
+PLUG_WIRE = "kls_wire_plug"  # wires.PLUG: on a wire's conductor and jacket, it starts at a plugged housing's contact
+CABLE_MODEL = "cable"  # wires.MODEL: a cable model's placed objects
 SEE_THROUGH_AMOUNT = "kileido_see_through_amount"  # the Scene property: how far cases fade
 WIRE_SEE_THROUGH = "kileido_wires_see_through"  # the Scene property: Transparent jackets (the Wires tab)
 WIRE_SEE_THROUGH_AMOUNT = "kileido_wires_see_through_amount"  # the Scene property: how far jackets fade
@@ -243,7 +248,7 @@ def add_to(material):
 
 def make_steady(material):
     """A material of KiLeidoscope's own (a wire's) on the steady stage from now on, its X-ray
-    stage from before taken off: Transparent cases then fade it by object."""
+    stage from before taken off: Transparent jackets then fades it by object."""
     if material is None or material.node_tree is None or material.get(STEADY):
         return
     nodes, links = material.node_tree.nodes, material.node_tree.links
@@ -258,16 +263,36 @@ def make_steady(material):
     add_to(material)
 
 
+def plug_kept(obj):
+    """Whether X-ray keeps a wire's object (wire_libraries API 8): a plugged housing's (PLUGGED)
+    while its part is selected, all of it but its case and cover (its contacts, a paddle card,
+    solder), its wires' conductors (PLUG_WIRE; their jackets fade, as its case does) and what of
+    its cable's model is no case, cover or jacket (a drain), as a selected library part's insides
+    stay."""
+    if not _active or obj.get(WIRE) not in board.highlight_components.get("footprints", set()):
+        return False
+    piece = obj.get(WIRE_PIECE)
+    if piece == PLUGGED:
+        return obj.get("kls_role") not in ("case", "cover")
+    if piece == "conductor":
+        return obj.get(PLUG_WIRE) == 1
+    if piece == CABLE_MODEL and obj.get("kls_role") not in ("case", "cover", "jacket"):
+        from . import wires  # (imports this module)
+        return bool(wires.plugged(obj[WIRE]))
+    return False
+
+
 def wire_focus(obj, see_through=None):
     """A wire's object (wires.py) as the steady stage reads it: never cut, its jacket (an end
     item's case or cover) see-through while Transparent jackets is on (`see_through`: the
-    switch, else the scene's)."""
+    switch, else the scene's); a plugged housing's insides kept by X-ray (`plug_kept`)."""
     if see_through is None:
         see_through = bool(getattr(bpy.context.scene, WIRE_SEE_THROUGH, False))
     see = float(see_through and obj.get("kls_role") in ("jacket", "case", "cover"))  # (an end item's case too)
-    if obj.get(SEE_THROUGH, 0.0) != see or tuple(obj.get(FOCUS, ())) != (0.0, see, 1.0):
-        obj[KEEP], obj[SEE_THROUGH] = 0.0, see
-        obj[FOCUS] = (0.0, see, 1.0)
+    keep = float(plug_kept(obj))
+    if obj.get(SEE_THROUGH, 0.0) != see or obj.get(KEEP, 0.0) != keep or tuple(obj.get(FOCUS, ())) != (keep, see, 1.0):
+        obj[KEEP], obj[SEE_THROUGH] = keep, see
+        obj[FOCUS] = (keep, see, 1.0)
         obj.update_tag()
     if obj.get("kls_role") in ("jacket", "case", "cover"):
         for slot in obj.material_slots:
@@ -332,7 +357,8 @@ def opened(footprint_id):
 def _open_selected_parts():
     """A selected footprint's library part: everything but its case stays unfaded. With
     Transparent cases on, every library part's case and clear cover fade; with Transparent
-    jackets on, every wire's jacket (`wire_focus`)."""
+    jackets on, every wire's jacket (`wire_focus`; a housing plugged onto the selected part
+    opens with it)."""
     if board.collection is None:
         return
     chosen = board.highlight_components.get("footprints", set())

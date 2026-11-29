@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="606" viewBox="0 0 680 606" role="img">
+<title>KiLeidoscope wire library</title>
+<desc>KiCad's live API gives each footprint's name and fields and its pads' numbers and nets; the bridge reads them and sends them in its frames. In the Blender add-on, wires come from KiCad's wire footprints, KiLeidoscope Wire fields and clicked pads. The Wires tab sets each wire's gauge, colour, twist and length; building makes each wire's route, path and twisted pairs, as a conductor and a jacket on the footprint, with looks from My wires and add-on libraries through the kileidoscope_wires hook. Reflowed solder, X-ray, the cut plane and moves in KiCad then treat the wire objects.</desc>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<style>
+text { font-family: "Segoe UI", "Inter", "Helvetica Neue", Arial, sans-serif; dominant-baseline: central; }
+.th { font-size: 14px; font-weight: 500; }
+.ts { font-size: 12px; font-weight: 400; }
+.lbl { fill: #59636E; }
+.arr { stroke: #818B98; stroke-width: 1.5; fill: none; }
+.group { stroke: #818B98; stroke-width: 0.5; stroke-dasharray: 4 4; fill: none; }
+</style>
+</defs>
+<rect x="30" y="14" width="620" height="86" rx="8" class="group"/>
+<text class="ts lbl" x="46" y="30">KiCad</text>
+<rect x="30" y="110" width="620" height="100" rx="8" class="group"/>
+<text class="ts lbl" x="46" y="126">Bridge</text>
+<rect x="30" y="232" width="620" height="360" rx="8" class="group"/>
+<text class="ts lbl" x="46" y="248">Blender add-on</text>
+<rect x="210" y="30" width="260" height="56" rx="8" fill="#314CB0" stroke="#314CB0" stroke-width="0.5"/>
+<text class="th" x="340" y="50" text-anchor="middle" fill="#FFFFFF">KiCad, live</text>
+<text class="ts" x="340" y="68" text-anchor="middle" fill="#D6DDF5">footprints: name, fields; pads: number, net</text>
+<rect x="150" y="140" width="170" height="56" rx="8" fill="#CDEBC5" stroke="#639922" stroke-width="0.5"/>
+<text class="th" x="235" y="160" text-anchor="middle" fill="#173404">Footprint reader</text>
+<text class="ts" x="235" y="178" text-anchor="middle" fill="#3B6D11">kicad_reader.py</text>
+<rect x="360" y="140" width="170" height="56" rx="8" fill="#CDEBC5" stroke="#639922" stroke-width="0.5"/>
+<text class="th" x="445" y="160" text-anchor="middle" fill="#173404">Frames</text>
+<text class="ts" x="445" y="178" text-anchor="middle" fill="#3B6D11">protocol.py</text>
+<rect x="50" y="262" width="180" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="140" y="282" text-anchor="middle" fill="#412402">Wire footprints</text>
+<text class="ts" x="140" y="300" text-anchor="middle" fill="#633806">SolderWire, SolderWirePad</text>
+<rect x="250" y="262" width="180" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="340" y="282" text-anchor="middle" fill="#412402">Wire fields</text>
+<text class="ts" x="340" y="300" text-anchor="middle" fill="#633806">KiLeidoscope Wire &lt;pad&gt;</text>
+<rect x="450" y="262" width="180" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="540" y="282" text-anchor="middle" fill="#412402">Clicked pads</text>
+<text class="ts" x="540" y="300" text-anchor="middle" fill="#633806">a click (pick.py), Add a wire</text>
+<rect x="45" y="348" width="130" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="110" y="368" text-anchor="middle" fill="#412402">Wires tab</text>
+<text class="ts" x="110" y="386" text-anchor="middle" fill="#633806">gauge, colour, length</text>
+<rect x="200" y="348" width="280" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="340" y="368" text-anchor="middle" fill="#412402">Building</text>
+<text class="ts" x="340" y="386" text-anchor="middle" fill="#633806">route, path, twisted pairs</text>
+<rect x="45" y="434" width="130" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="110" y="454" text-anchor="middle" fill="#412402">My wires</text>
+<text class="ts" x="110" y="472" text-anchor="middle" fill="#633806">one .blend per look</text>
+<rect x="200" y="434" width="280" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="340" y="454" text-anchor="middle" fill="#412402">Wire objects</text>
+<text class="ts" x="340" y="472" text-anchor="middle" fill="#633806">conductor and jacket, on the footprint</text>
+<rect x="505" y="434" width="130" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="570" y="454" text-anchor="middle" fill="#412402">Add-on libraries</text>
+<text class="ts" x="570" y="472" text-anchor="middle" fill="#633806">kileidoscope_wires</text>
+<rect x="45" y="520" width="132" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="111" y="540" text-anchor="middle" fill="#412402">Reflowed solder</text>
+<text class="ts" x="111" y="558" text-anchor="middle" fill="#633806">solder.py</text>
+<rect x="197" y="520" width="132" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="263" y="540" text-anchor="middle" fill="#412402">X-ray</text>
+<text class="ts" x="263" y="558" text-anchor="middle" fill="#633806">focus.py</text>
+<rect x="349" y="520" width="132" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="415" y="540" text-anchor="middle" fill="#412402">Cut plane</text>
+<text class="ts" x="415" y="558" text-anchor="middle" fill="#633806">cut.py</text>
+<rect x="501" y="520" width="132" height="56" rx="8" fill="#E87D0D" stroke="#E87D0D" stroke-width="0.5"/>
+<text class="th" x="567" y="540" text-anchor="middle" fill="#412402">Moves in KiCad</text>
+<text class="ts" x="567" y="558" text-anchor="middle" fill="#633806">components.py</text>
+<line x1="320" y1="86" x2="245" y2="138" class="arr" marker-end="url(#arrow)"/>
+<line x1="320" y1="168" x2="358" y2="168" class="arr" marker-end="url(#arrow)"/>
+<line x1="400" y1="196" x2="160" y2="260" class="arr" marker-end="url(#arrow)"/>
+<line x1="430" y1="196" x2="350" y2="260" class="arr" marker-end="url(#arrow)"/>
+<line x1="470" y1="196" x2="530" y2="260" class="arr" marker-end="url(#arrow)"/>
+<line x1="160" y1="318" x2="255" y2="346" class="arr" marker-end="url(#arrow)"/>
+<line x1="340" y1="318" x2="340" y2="346" class="arr" marker-end="url(#arrow)"/>
+<line x1="520" y1="318" x2="425" y2="346" class="arr" marker-end="url(#arrow)"/>
+<line x1="175" y1="376" x2="198" y2="376" class="arr" marker-end="url(#arrow)"/>
+<line x1="340" y1="404" x2="340" y2="432" class="arr" marker-end="url(#arrow)"/>
+<line x1="110" y1="404" x2="110" y2="432" class="arr" marker-end="url(#arrow)"/>
+<text class="ts lbl" x="104" y="418" text-anchor="end">Save look</text>
+<line x1="175" y1="462" x2="198" y2="462" class="arr" marker-end="url(#arrow)"/>
+<line x1="505" y1="462" x2="482" y2="462" class="arr" marker-end="url(#arrow)"/>
+<line x1="280" y1="490" x2="115" y2="518" class="arr" marker-end="url(#arrow)"/>
+<line x1="320" y1="490" x2="268" y2="518" class="arr" marker-end="url(#arrow)"/>
+<line x1="360" y1="490" x2="410" y2="518" class="arr" marker-end="url(#arrow)"/>
+<line x1="400" y1="490" x2="562" y2="518" class="arr" marker-end="url(#arrow)"/>
+</svg>

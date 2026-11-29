@@ -13,6 +13,7 @@ dump*.json
 _dev/
 dist/
 *.in-use
+/*.glb
 
 # KiCad's own files beside a project (templates/ included)
 *-backups/

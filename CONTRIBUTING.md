@@ -29,6 +29,8 @@ blender --background --factory-startup --python-exit-code 1 --python tests/blend
 blender --background --factory-startup --python-exit-code 1 --python tests/blender/run_parts.py
 ```
 
+The wire tests, `tests/blender/run_wires.py` and `tests/blender/run_wire_*.py`, run the same way, one script per Blender, on the wire test board (`tests/fixtures/wire_test.kicad_pcb`: the KiLeidoscope Wires template's board with J9 to J14 for housings and plugs, dumped to `tests/fixtures/wire_test.kicad_dump.json`); `run_wire_keep.py` exports the board's models, so set `KILEIDO_KICAD_CLI` to KiCad 10's `kicad-cli`. CI runs every `tests/blender/run_*.py` this way, on Linux with Blender 5.1 and 5.2.
+
 Add-ons that build on KiLeidoscope (turntables, camera rigs, lighting) use its studio hook: see `docs/studio-hook.md`.
 
 `python tools/build_package.py` writes the KiCad package, `dist/kileidoscope-<version>.zip`.

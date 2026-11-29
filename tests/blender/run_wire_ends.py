@@ -2,7 +2,7 @@
 library's ferrule placed on a wire's far end, its origin where the wire's Length ends, turned
 to the wire's way on; the conductor running on into it, the jacket stopping where its entry
 says; following Length; a note where it does not take the wire's conductor; Cut again; its
-library gone and back; one with its wire for Transparent cases, a click and the solder.
+library gone and back; one with its wire for Transparent jackets, a click and the solder.
 
 blender --background --factory-startup --python tests/blender/run_wire_ends.py
 """
@@ -165,6 +165,18 @@ def main():
     assert math.isclose(through_length(line[:-1]), setting("J2").length_mm * 1e-3, rel_tol=0.005)
     assert wires.end_note(setting("J2")) is None  # a 0.9 mm conductor: the ferrule takes 0.6 to 1.0 mm
     assert solder.last_build("THT")["joints"] == joints  # the ferrule holds no joint
+    # the next update keeps it all: the ferrule's copies carry the wire's key (nothing built again)
+    kept = {obj.name: obj.as_pointer() for obj in (*found[("J2", "1", "conductor")], *ends)}
+    calls, invalidate = [], solder.invalidate
+    solder.invalidate = lambda *args, **kwargs: calls.append(1)
+    try:
+        wire_libraries.refresh_all()
+    finally:
+        solder.invalidate = invalidate
+    again = pieces()
+    assert not calls and {obj.name: obj.as_pointer() for obj in (*again[("J2", "1", "conductor")],
+                                                                 *again[("J2", "1", "end")])} == kept
+    assert all(obj[wires.KEY] == again[("J2", "1", "conductor")][0][wires.KEY] for obj in again[("J2", "1", "end")])
 
     # Longer: the ferrule moves on with the wire's end
     setting("J2").length_mm += 10.0

@@ -10,6 +10,7 @@ blender --background --factory-startup --python tests/blender/run_wire_settings.
 import json
 import math
 import sys
+import tempfile
 from pathlib import Path
 
 import bpy
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, cut, shading, solder, state, wires  # noqa: E402
+from kileido import apply, cut, kicad_cli, shading, solder, state, wire_libraries, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -112,7 +113,10 @@ class FakeLayout:
 
 def main():
     assert bpy.app.background
+    folder = Path(tempfile.mkdtemp(prefix="kls_wire_settings_"))
+    kicad_cli.cache_root = lambda: folder / "cache" / "exports"  # never the user's settings or My wires
     kileido.register()
+    wire_libraries.set_my_wires_folder(folder / "my-wires")
     scene = bpy.context.scene
     scene.kileido_show_solder = True
     scene.kileido_solder_reflowed = True
@@ -123,8 +127,7 @@ def main():
     joints = solder.last_build("THT")["joints"]
     one, two = j1_settings()["1"], j1_settings()["2"]
     one.twist_with = "NONE"  # J1's pair twists by default (run_wire_pairs.py): here each wire runs on its own
-    # Stranded by default, the bundle a little wider than the gauge's solid conductor
-    # (run_wire_strands.py): here the gauge's own sizes, as a solid conductor has them
+    # Every conductor solid: the gauge's own sizes
     one.conductor = two.conductor = "SOLID"
 
     # The defaults: the footprint's wire (0.9 mm conductor, 2.1 mm jacket), tinned, coloured from its net
@@ -213,9 +216,9 @@ def main():
     log = []
     kileido._draw_wires(FakeLayout(log), scene)
     drawn = [(entry[1], entry[2]) for entry in log if entry[0] == "prop" and entry[3] == one]
-    # (Conductor: run_wire_strands.py; Look: run_wire_looks.py; Direction: run_wire_direction.py;
-    # Twist with, and Twists per cm, a pair's, greyed while it does not twist: run_wire_pairs.py)
-    # (Conductor greyed out for now, every conductor solid: no setting drawn, wires.STRANDS)
+    # (Look: run_wire_looks.py; Direction: run_wire_direction.py; Twist with, and Twists per cm, a
+    # pair's, greyed while it does not twist: run_wire_pairs.py)
+    # (no Conductor row: every conductor is solid, stranded conductors are parked in _dev/parked)
     assert drawn == [("gauge", True), ("colour", True), ("custom_colour", True), ("cable", True), ("direction", True),
                      ("twist_with", True), ("twists_per_cm", False), ("length_mm", True), ("end", True),
                      ("insulation", True), ("finish", True), ("look", True)], drawn

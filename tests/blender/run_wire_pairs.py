@@ -10,6 +10,7 @@ blender --background --factory-startup --python tests/blender/run_wire_pairs.py
 import json
 import math
 import sys
+import tempfile
 from pathlib import Path
 
 import bpy
@@ -20,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, solder, state, wire_paths, wires  # noqa: E402
+from kileido import apply, kicad_cli, solder, state, wire_libraries, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -205,7 +206,10 @@ def drawn(item):
 
 def main():
     assert bpy.app.background
+    folder = Path(tempfile.mkdtemp(prefix="kls_wire_pairs_"))
+    kicad_cli.cache_root = lambda: folder / "cache" / "exports"  # never the user's settings or My wires
     kileido.register()
+    wire_libraries.set_my_wires_folder(folder / "my-wires")
     scene = bpy.context.scene
     scene.kileido_show_solder = True
     scene.kileido_solder_reflowed = True

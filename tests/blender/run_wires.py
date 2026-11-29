@@ -1,7 +1,9 @@
 """Headless Blender checks of the wires (wires.py) on a real KiCad 10 board of KiCad's own
-Connector_Wire footprints (made with pcbnew and read by the bridge; _dev/boards/wire_test
-makes it again): J1 SolderWire-0.5sqmm_1x02_P4.6mm_D0.9mm_OD2.1mm, pad 1 on BAT+, pad 2 on
-BAT-; J2 the single strain relief (..._Relief) on VIN; J3 the double one (..._Relief2x) on GND;
+Connector_Wire footprints (tests/fixtures/wire_test.kicad_pcb, the KiLeidoscope Wires
+template's board with J9-J14 for housings and plugs, read by the bridge into
+tests/fixtures/wire_test.kicad_dump.json): J1
+SolderWire-0.5sqmm_1x02_P4.6mm_D0.9mm_OD2.1mm, pad 1 on BAT+, pad 2 on BAT-; J2 the single
+strain relief (..._Relief) on VIN; J3 the double one (..._Relief2x) on GND;
 J4 SolderWirePad_1x01_SMD_2x4mm on VOUT and J5 SolderWirePad_1x01_SMD_1.5x3mm on 0V: SMD pads a
 wire is soldered flat onto, by hand.
 
@@ -11,6 +13,7 @@ blender --background --factory-startup --python tests/blender/run_wires.py
 import json
 import math
 import sys
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -22,7 +25,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, components, cut, focus, models, pick, solder, state, wire_paths, wires  # noqa: E402
+from kileido import (apply, components, cut, focus, kicad_cli, models, pick, solder, state,  # noqa: E402
+                     wire_libraries, wire_paths, wires)
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -141,7 +145,10 @@ class FakeLayout:
 
 def main():
     assert bpy.app.background
+    folder = Path(tempfile.mkdtemp(prefix="kls_wires_"))
+    kicad_cli.cache_root = lambda: folder / "cache" / "exports"  # never the user's settings or My wires
     kileido.register()
+    wire_libraries.set_my_wires_folder(folder / "my-wires")
     scene = bpy.context.scene
     scene.kileido_show_solder = True
     scene.kileido_solder_reflowed = True

@@ -16,12 +16,13 @@ from pathlib import Path
 
 import bpy
 import numpy as np
+from mathutils import Vector
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, kicad_cli, solder, state, wire_libraries, wires  # noqa: E402
+from kileido import apply, kicad_cli, solder, state, wire_libraries, wire_paths, wires  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -60,7 +61,8 @@ def make_library(path):
     index.write(json.dumps({"cables": [{"name": "2-pair test", "collection": "Cable_2P_test", "cores": 4,
                                         "conductor": 0.51, "outside": 0.95, "length": 100.0,
                                         "colours": ["white/orange", "orange", "White / Green", "green", "blue"],
-                                        "pairs": [{"cores": [1, 2], "lay": 15.0}, {"cores": [3, 4], "lay": 18.0}]}]}))
+                                        "pairs": [{"cores": [1, 2], "lay": 15.0}, {"cores": [3, 4], "lay": 18.0}]}],
+                             "ends": [{"name": "Test end", "collection": "Cable_2P_test"}]}))  # (for a core: none)
     bpy.data.libraries.write(str(path), {model, index}, fake_user=True)
     bpy.data.texts.remove(index)
     return path
@@ -177,6 +179,30 @@ def main():
     setting("J8", "2").cable_length_mm = 80.0
     assert all(setting(*core).cable_length_mm == 80.0 for core in order)
     assert solder.last_build("THT")["joints"] == joints
+    # Direction only on the first core: the others run its way (no row for them)
+    assert [wires.steers(setting(*core)) for core in order] == [True, False, False, False]
+    # the cable's path bent by hand to a new length: Cable length on all four, J8's too
+    route = wire_paths.find(setting("J7").footprint_id, setting("J7").pad_id, wire_paths.ROUTE)
+    assert route is not None
+    point = route.data.splines[0].bezier_points[-1]
+    move = Vector((-15e-3, 0.0, 10e-3))
+    point.co, point.handle_left, point.handle_right = point.co + move, point.handle_left + move, point.handle_right + move
+    route.data.update_tag()
+    wire_paths._sync()
+    bent = wire_paths.length_of(route) * 1e3
+    assert abs(bent - 80.0) > 1.0, bent
+    assert all(math.isclose(setting(*core).cable_length_mm, bent, rel_tol=1e-5) for core in order), \
+        [setting(*core).cable_length_mm for core in order]
+    # an End on a core (a twisted pair's second): none drawn, no note, and the next update keeps it all
+    setting("J7", "2").end = f"addon:{LIBRARY}|Test end"
+    assert ("J7", "2", wires.END) not in pieces() and wires.end_note(setting("J7", "2")) is None
+    calls, invalidate = [], solder.invalidate
+    solder.invalidate = lambda *args, **kwargs: calls.append(1)
+    try:
+        wire_libraries.refresh_all()
+    finally:
+        solder.invalidate = invalidate
+    assert not calls and ("J7", "2", wires.END) not in pieces()
 
     # J8 leaving: J7's cable on with its two, J8 a twisted pair again
     setting("J8").cable = "NO_CABLE"
