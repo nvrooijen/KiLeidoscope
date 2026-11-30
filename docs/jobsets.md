@@ -42,7 +42,7 @@ PCB editor open.
    Blender path at the start:
 
    ```
-   "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" --background --python-exit-code 1 --python "${KICAD10_3RD_PARTY}/plugins/com_github_nvrooijen_kileidoscope/blender_addon/start.py" -- --studio "${KIPRJMOD}/${PROJECTNAME}.kicad_pcb" --output "${JOBSET_OUTPUT_WORK_PATH}/renders"
+   "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" --background --python-exit-code 5 --python "${KICAD10_3RD_PARTY}/plugins/com_github_nvrooijen_kileidoscope/blender_addon/start.py" -- --studio "${KIPRJMOD}/${PROJECTNAME}.kicad_pcb" --output "${JOBSET_OUTPUT_WORK_PATH}/renders"
    ```
 
    **Expanded command:** under it shows the line with KiCad's variables filled
@@ -111,6 +111,7 @@ template shared with someone else needs theirs at the start of the line.
   | 2 | no such board, or an option given wrongly (an unknown `--parts` library included) |
   | 3 | the board or its studio setup could not be read: the message names the file and the value |
   | 4 | the render failed: the board's models or overlays could not be exported, the PNGs could not be written, or Blender is older than 5.1 |
+  | 5 | Blender could not run KiLeidoscope at all: most often a wrong path to `start.py` in the line (check **Expanded command:**) |
 
 - If KiLeidoscope's Python is not found (a KiCad that has never loaded the
   plugin, such as a build server), set the environment variable

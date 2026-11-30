@@ -1,5 +1,7 @@
-"""kicad-cli lookup and the persistent export cache (worker threads only, but for
-`clear_cache`)."""
+"""kicad-cli lookup, the lookup of KiCad's Python (with pcbnew and numpy) that reads a saved
+board for the terminal render (`kicad_python`), and the persistent export cache (worker
+threads only, but for `clear_cache`). Programs are only ever taken from PATH's own folders,
+never from the current one (`on_path`)."""
 
 import hashlib
 import json
@@ -117,11 +119,15 @@ def python_candidates(cli=""):
 
 
 def kicad_python(cli=""):
-    """The first candidate that imports pcbnew and numpy, or ""."""
+    """The first candidate that imports pcbnew and numpy, or "". Isolated (-I: neither the
+    folder it runs in nor PYTHONPATH on its path; Python 3.4+, so KiCad's 3.9 on macOS too),
+    and run in KiLeidoscope's own folder: `-c` would otherwise import a numpy.py lying in the
+    folder the render was started from (a project from someone else's template)."""
+    here = Path(__file__).resolve().parents[2]  # the KiLeidoscope folder
     for path in python_candidates(cli):
         try:
-            result = subprocess.run([path, "-c", "import pcbnew, numpy"], capture_output=True, timeout=60,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            result = subprocess.run([path, "-I", "-c", "import pcbnew, numpy"], capture_output=True, timeout=60,
+                                    cwd=here, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError):
             continue
         if result.returncode == 0:

@@ -53,7 +53,8 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q xvfb libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri \
-            libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6
+            libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 \
+            python3-numpy  # with KiCad's pcbnew: the Python that reads a saved board (run_studio_cameras)
       - name: KiCad 10 (its kicad-cli makes the mask, silkscreen and model exports)
         run: |
           # Asked for by version, so apt fails here rather than install the archive's
@@ -67,6 +68,7 @@ jobs:
             sleep 60
           done
           kicad-cli version
+          python3 -c "import pcbnew, numpy; print('pcbnew', pcbnew.Version(), 'numpy', numpy.__version__)"
       - uses: actions/cache@v4
         with:
           path: blender

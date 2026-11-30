@@ -127,19 +127,19 @@ it usually is.
 Windows (PowerShell):
 
 ```
-& "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" --background --python-exit-code 1 --python "$([Environment]::GetFolderPath('MyDocuments'))\KiCad\10.0\3rdparty\plugins\com_github_nvrooijen_kileidoscope\blender_addon\start.py" -- --studio "C:\path\to\board.kicad_pcb"
+& "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" --background --python-exit-code 5 --python "$([Environment]::GetFolderPath('MyDocuments'))\KiCad\10.0\3rdparty\plugins\com_github_nvrooijen_kileidoscope\blender_addon\start.py" -- --studio "C:\path\to\board.kicad_pcb"
 ```
 
 macOS:
 
 ```
-/Applications/Blender.app/Contents/MacOS/Blender --background --python-exit-code 1 --python ~/Documents/KiCad/10.0/3rdparty/plugins/com_github_nvrooijen_kileidoscope/blender_addon/start.py -- --studio ~/path/to/board.kicad_pcb
+/Applications/Blender.app/Contents/MacOS/Blender --background --python-exit-code 5 --python ~/Documents/KiCad/10.0/3rdparty/plugins/com_github_nvrooijen_kileidoscope/blender_addon/start.py -- --studio ~/path/to/board.kicad_pcb
 ```
 
 Linux (`blender` as found on your PATH; from a downloaded Blender, its full path):
 
 ```
-blender --background --python-exit-code 1 --python ~/.local/share/kicad/10.0/3rdparty/plugins/com_github_nvrooijen_kileidoscope/blender_addon/start.py -- --studio ~/path/to/board.kicad_pcb
+blender --background --python-exit-code 5 --python ~/.local/share/kicad/10.0/3rdparty/plugins/com_github_nvrooijen_kileidoscope/blender_addon/start.py -- --studio ~/path/to/board.kicad_pcb
 ```
 
 On Windows the line asks Windows where your Documents folder is, which is also
@@ -196,9 +196,9 @@ this Blender lacks); 2 no such file, a file that is not a board (`.kicad_pcb`), 
 project (`.kicad_pro`, whose board is rendered) or a `.blend`, or an option given
 wrongly, an unknown `--parts` library included; 3 the board or its setup could not
 be read; 4 the render failed: a board's models or overlays could not be exported,
-the PNGs could not be written, or Blender is older than 5.1.
-Keep `--python-exit-code 1` in the line, so that Blender also says so if
-KiLeidoscope cannot even start.
+the PNGs could not be written, or Blender is older than 5.1; 5 Blender could not
+run KiLeidoscope at all, most often a wrong path to `start.py` in the line. Keep
+`--python-exit-code 5` in the line: without it Blender gives 0 for that too.
 
 If KiLeidoscope's Python is not found (a KiCad that has never loaded the
 plugin, such as a build server running only kicad-cli), set

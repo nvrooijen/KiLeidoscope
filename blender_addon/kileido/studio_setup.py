@@ -50,6 +50,7 @@ MAX_SAMPLES = 16384
 _UNSAFE = re.compile(r'[\\/:*?"<>|#\x00-\x1f]')  # not allowed in a Windows file name; # is Blender's frame number
 _RESERVED = re.compile(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$")  # Windows device names
 MAX_NAME_BYTES = 255  # Blender 5's longest object name
+MAX_STEM_BYTES = 100  # a PNG's name at most (a 255-byte name in a deep folder is too long a path on Windows)
 problem = [""]  # why the setup beside a board did not load (the Studio column shows it), "" when it did
 EXPORT_TIMEOUT_S = 900  # the terminal render waits this long for a board's models and overlays
 DEFAULT_SAMPLES = 128  # Cycles samples for a board rendered without a studio setup (denoised)
@@ -397,7 +398,10 @@ def load_with_boards(scene=None):
 def file_stem(name):
     """A camera's name as a file name: no character a file name may not hold (nor #, which
     Blender would turn into the frame number), no Windows device name."""
-    stem = _UNSAFE.sub("_", name).strip(" .") or "camera"
+    stem = _UNSAFE.sub("_", name).strip(" .")
+    if len(stem.encode("utf-8")) > MAX_STEM_BYTES:  # a long name: cut on a whole character
+        stem = stem.encode("utf-8")[:MAX_STEM_BYTES].decode("utf-8", "ignore").strip(" .")
+    stem = stem or "camera"
     return f"{stem}_" if _RESERVED.match(stem) else stem
 
 
@@ -431,10 +435,15 @@ def chosen_cameras(scene, names=None):
     return list(dict.fromkeys(by_name.get(name) or folded[name.casefold()] for name in names))
 
 
-def render_all(scene, folder, cameras=None):
+class RenderError(RuntimeError):
+    """Some cameras could not be rendered (the others were)."""
+
+
+def render_all(scene, folder, cameras=None, report=None):
     """Render `cameras` (default: every camera of `scene` not disabled in renders), one PNG
-    each in `folder`, named after the camera; the scene camera and output settings are put
-    back. Returns the files."""
+    each in `folder`, named after the camera, `report(path)` called for each one written;
+    the scene camera and output settings are put back. A camera that fails does not stop
+    the others: RenderError names those that failed once the rest are done. Returns the files."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     render = scene.render
@@ -446,12 +455,24 @@ def render_all(scene, folder, cameras=None):
         image.file_format = "PNG"
         image.color_mode = "RGBA" if render.film_transparent else "RGB"
         cameras = chosen_cameras(scene) if cameras is None else cameras
+        failed = []
         for obj, stem in file_stems(cameras).items():
             path = folder / f"{stem}.png"
             scene.camera = obj
             render.filepath = str(path)
-            bpy.ops.render.render(write_still=True, scene=scene.name)
+            try:
+                bpy.ops.render.render(write_still=True, scene=scene.name)
+            except RuntimeError as exc:  # Blender's report, e.g. a PNG it cannot save
+                failed.append(f"{obj.name} ({exc})")
+                continue
+            if not path.is_file():
+                failed.append(f"{obj.name} (no PNG written)")
+                continue
             written.append(path)
+            if report is not None:
+                report(path)
+        if failed:
+            raise RenderError(f"{len(failed)} of {len(cameras)} cameras not rendered: " + "; ".join(failed))
     finally:
         scene.camera, render.filepath = kept[0], kept[1]
         _set(image, "file_format", kept[2])
@@ -544,19 +565,26 @@ def read_board_file(path):
     if not python:
         raise BoardReadError("no KiCad Python with pcbnew and numpy was found; set KILEIDO_KICAD_PYTHON to it")
     root = Path(__file__).resolve().parents[2]  # the KiLeidoscope folder: the bridge is beside the add-on
-    environment = {**os.environ, "KILEIDO_KICAD_PYTHON": python}  # the bridge's KiCad Python: the same one
+    # The bridge's KiCad Python: the same one. UTF-8 both ways: a Windows Python writes its pipes
+    # in the ANSI code page, and a board's name with an accent would hide why a read failed.
+    environment = {**os.environ, "KILEIDO_KICAD_PYTHON": python, "PYTHONIOENCODING": "utf-8"}
     with tempfile.TemporaryDirectory(prefix="kileido_studio_") as folder:
         output = Path(folder) / "board.kls"
         try:
             result = subprocess.run([python, "-m", "kileido_bridge", "dump", str(output), "--board", str(path)],
-                                    cwd=root, env=environment, capture_output=True, text=True, timeout=1200,
+                                    cwd=root, env=environment, capture_output=True, encoding="utf-8",
+                                    errors="replace", timeout=1200,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError) as exc:
             raise BoardReadError(str(exc)) from exc
         if result.returncode != 0 or not output.is_file():
             raise BoardReadError((result.stderr or result.stdout).strip()[-600:])
-        summary = json.loads(result.stdout.strip().splitlines()[-1])
-        return output.read_bytes(), summary.get("warnings", [])
+        lines = (result.stdout or "").strip().splitlines()
+        try:
+            summary = json.loads(lines[-1]) if lines else {}
+        except ValueError:  # the bridge printed something else last: no warnings to pass on
+            summary = {}
+        return output.read_bytes(), summary.get("warnings", []) if isinstance(summary, dict) else []
 
 
 def load_board(path):
@@ -785,6 +813,5 @@ def _render(options):
         scene.cycles.device = "GPU"
     _say(_describe(scene, cameras))
     folder = (options.output or source.parent / "renders").resolve()
-    for path in render_all(scene, folder, cameras):
-        _say(f"rendered {path}")
+    render_all(scene, folder, cameras, report=lambda path: _say(f"rendered {path}"))
     return 0

@@ -215,6 +215,10 @@ def main():
         stems = list(studio_setup.file_stems([Named(name) for name in ("Top", "top", "A/B", "A:B", "Shot #1", "nul")])
                      .values())
         assert stems == ["Top", "top (2)", "A_B", "A_B (2)", "Shot _1", "nul_"], stems
+        # A name as long as Blender allows makes a short enough file name, cut on a whole character.
+        long_stems = list(studio_setup.file_stems([Named("ü" * 127), Named("ü" * 120)]).values())
+        assert all(len(stem.encode("utf-8")) <= studio_setup.MAX_STEM_BYTES + 4 for stem in long_stems), long_stems
+        assert long_stems[0] == "ü" * 50 and long_stems[1] == "ü" * 50 + " (2)", long_stems
 
         # Remove: the scene camera goes, another becomes it.
         assert bpy.ops.kileido.camera_remove() == {"FINISHED"}
@@ -330,7 +334,21 @@ def check_board_file(folder):
         cli = kicad_cli.executable()
     except RuntimeError:
         cli = ""
-    if not kicad_cli.kicad_python(cli):
+    # The check for KiCad's Python runs nothing from the folder the render starts in: a
+    # numpy.py there (a project from someone else's template) is not imported.
+    planted = folder / "planted"
+    planted.mkdir()
+    (planted / "numpy.py").write_text(f"open({str(planted / 'RAN')!r}, 'w').close()\n", encoding="utf-8")
+    old_dir = os.getcwd()
+    os.chdir(planted)
+    try:
+        python = kicad_cli.kicad_python(cli)
+    finally:
+        os.chdir(old_dir)
+    assert not (planted / "RAN").exists(), "the Python check ran a numpy.py from the current folder"
+    if not python:
+        # CI installs KiCad 10 and numpy (.github/workflows/test.yml): there this must not be skipped.
+        assert not os.environ.get("CI"), "no KiCad Python with pcbnew and numpy in CI"
         print("run_studio_cameras: no KiCad Python with pcbnew and numpy, the board file render is not checked")
         return
     project = folder / "wires"
@@ -388,6 +406,15 @@ def check_board_file(folder):
          "--output", str(project / "blocked" / "renders")],
         capture_output=True, text=True, timeout=600)
     assert result.returncode == 4 and "the render failed" in result.stderr, result.stderr[-2000:]
+    # One camera that cannot be saved (a folder has its PNG's name) does not stop the other.
+    (project / "half" / "Side.png").mkdir(parents=True)
+    result = subprocess.run(
+        [bpy.app.binary_path, "--background", "--factory-startup", "--python",
+         str(ROOT / "blender_addon" / "start.py"), "--", "--studio", str(project / "wire_test.kicad_pcb"),
+         "--samples", "1", "--output", str(project / "half")],
+        capture_output=True, text=True, timeout=600)
+    assert result.returncode == 4 and "1 of 2 cameras not rendered: Side" in result.stderr, result.stderr[-2000:]
+    assert (project / "half" / "Top.png").is_file()
     board = str(project / "wire_test.kicad_pcb")
 
     def terminal(*arguments):
