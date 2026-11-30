@@ -27,8 +27,8 @@ def executable(export=None):
     for candidate in ((export or {}).get("kicad_cli"), os.environ.get("KILEIDO_KICAD_CLI")):
         if candidate and Path(candidate).is_file():
             return candidate
-    found = shutil.which("kicad-cli")  # ~15 ms with a long PATH (measured, Windows)
-    if found and Path(found).is_file():
+    found = on_path("kicad-cli")  # ~15 ms with a long PATH (measured, Windows)
+    if found:
         return found
     for path in _installed():
         if path.is_file():
@@ -36,8 +36,97 @@ def executable(export=None):
     raise RuntimeError("kicad-cli was not found; set KILEIDO_KICAD_CLI to its path")
 
 
+def on_path(name):
+    """The program `name` in a folder of PATH, or "". Never from the current folder, as
+    Windows looks there first (shutil.which does too): a project folder the user opened a
+    terminal in could hold a kicad-cli.bat. On Windows only an .exe, and not a Store alias
+    (an empty file that opens the Microsoft Store)."""
+    names = [f"{name}.exe"] if sys.platform == "win32" else [name]
+    here = os.getcwd()
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip().strip('"')
+        if not folder or not os.path.isabs(folder) or _same_folder(folder, here):
+            continue
+        for candidate in names:
+            path = Path(folder) / candidate
+            try:
+                if path.is_file() and path.stat().st_size > 0 and os.access(path, os.X_OK):
+                    return str(path)
+            except OSError:
+                continue
+    return ""
+
+
+def _same_folder(a, b):
+    """The same folder however it is spelled: a link (macOS's /var is /private/var), or
+    another case where names ignore it."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # one of them is not there
+        return False
+
+
 def _version_key(path):
     return tuple(int(part) for part in re.findall(r"\d+", path.parent.parent.name))
+
+
+PLUGIN_ID = "com.github.nvrooijen.kileidoscope"  # KiCad names the plugin's Python environment after it
+
+
+def _plugin_pythons():
+    """The Python environments KiCad made for this plugin (one per KiCad version, newest
+    first): KiCad's own Python with numpy installed, and pcbnew through its packages. In
+    KiCad's cache folder, "kicad" on Linux and macOS (as its other user folders there), with
+    "KiCad" looked in too. A KiCad installed as a Flatpak keeps it inside the Flatpak, where
+    Blender cannot start it."""
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA", "")
+        if not os.path.isabs(local):  # unset: not the current folder instead
+            return []
+        caches, inside = [Path(local)], ("Scripts", "python.exe")
+    elif sys.platform == "darwin":
+        caches, inside = [Path.home() / "Library" / "Caches"], ("bin", "python3")
+    else:
+        caches, inside = [Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")], ("bin", "python3")
+    found = {}
+    for cache in caches:
+        for name in ("kicad", "KiCad"):  # one folder where names ignore case (Windows, macOS): found once
+            for path in (cache / name).glob(f"*/python-environments/{PLUGIN_ID}/" + "/".join(inside)):
+                try:
+                    info = path.stat()
+                    key = (info.st_dev, info.st_ino)
+                except OSError:
+                    key = os.path.normcase(str(path))
+                found.setdefault(key, path)
+    return sorted(found.values(), key=lambda path: tuple(int(part) for part in re.findall(r"\d+", path.parents[3].name)),
+                  reverse=True)
+
+
+def python_candidates(cli=""):
+    """Where a Python that can run the bridge on a saved board (pcbnew and numpy) may be:
+    KILEIDO_KICAD_PYTHON, the plugin's own environment, the Python beside kicad-cli, the system's."""
+    found = [os.environ.get("KILEIDO_KICAD_PYTHON", ""), *map(str, _plugin_pythons())]
+    if cli:
+        found.append(str(Path(cli).with_name("python.exe")))  # Windows: beside kicad-cli.exe
+        contents = next((parent for parent in Path(cli).parents if parent.name == "Contents"), None)
+        if contents is not None:  # macOS: inside KiCad.app
+            found.append(str(contents / "Frameworks" / "Python.framework" / "Versions" / "Current" / "bin" / "python3"))
+    found += ["/usr/bin/python3", on_path("python3")]
+    return [path for path in dict.fromkeys(found)
+            if path and os.path.isabs(path) and Path(path).is_file() and Path(path).stat().st_size > 0]
+
+
+def kicad_python(cli=""):
+    """The first candidate that imports pcbnew and numpy, or ""."""
+    for path in python_candidates(cli):
+        try:
+            result = subprocess.run([path, "-c", "import pcbnew, numpy"], capture_output=True, timeout=60,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0:
+            return path
+    return ""
 
 
 def _installed():
@@ -45,6 +134,8 @@ def _installed():
         roots = {Path(os.environ.get(name, "")) for name in ("ProgramFiles", "ProgramW6432")
                  if os.environ.get(name)} or {Path("C:/Program Files")}
         found = [path for root in roots for path in root.glob("KiCad/*/bin/kicad-cli.exe")]
+        if os.environ.get("LOCALAPPDATA"):  # KiCad's installer for the current user only
+            found += (Path(os.environ["LOCALAPPDATA"]) / "Programs").glob("KiCad/*/bin/kicad-cli.exe")
         return sorted(found, key=_version_key, reverse=True)
     if sys.platform == "darwin":
         return [Path("/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli")]

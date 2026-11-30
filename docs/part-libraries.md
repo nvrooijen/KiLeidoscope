@@ -97,8 +97,10 @@ A Blender add-on can offer a library, and run code when its parts are placed. It
 ```python
 import sys
 
+HOOK = "kileidoscope_parts"  # KiLeidoscope calls offer() itself when it starts
+
 def offer():
-    parts = sys.modules.get("kileidoscope_parts")  # None: KiLeidoscope isn't running
+    parts = sys.modules.get(HOOK)  # None: KiLeidoscope isn't running
     if parts is not None and parts.API_VERSION >= 1:
         parts.add_library("My library", "/path/to/my_library.blend", place=place)
 ```
@@ -114,7 +116,7 @@ def offer():
 | `STAGE_PREFIX` | `"KLS "`: KiLeidoscope's own stages in a part's materials are group nodes named so, last before the output. A stage of your own goes in front of them |
 | `API_VERSION` | Counts additions: a caller needing a later call checks for its version |
 
-These, the keys of `place`'s arguments and the object properties below are kept stable across KiLeidoscope versions. Versions only add: what is listed here stays. Nothing else in the add-on is meant for other add-ons. An add-on that registers before KiLeidoscope finds `None`: it calls `offer` again later (a timer, checking `has_library` first, or when it is first used).
+These, the keys of `place`'s arguments and the object properties below are kept stable across KiLeidoscope versions. Versions only add: what is listed here stays. Nothing else in the add-on is meant for other add-ons. An add-on that registers before KiLeidoscope finds `None`. With `HOOK` set at the top of the module that has `offer()`, as above, KiLeidoscope calls that `offer()` itself when it starts; a render without a window ([studio guide](studio.md#rendering-every-camera-from-a-terminal)) needs this, as Blender runs no timers there. Call `offer` again later too (a timer, checking `has_library` first), for a KiLeidoscope that starts again.
 
 Every placed object carries `kls_library_part` = 1, `kls_part_library` (the library's name), `kls_part_name` (the part's) and `kls_model_fp_id` (its footprint's `id`), so an add-on finds the objects placed from its own library and tells which footprint each is on.
 
