@@ -6,10 +6,13 @@ import math
 
 import numpy as np
 
-from .model import Point, Polygon, Ring
+from .model import Outline, Point, Polygon, Ring
 
 OUTLINE_PROBLEM = "Board outline is missing or malformed"  # every outline warning starts with it
 _CROSSING_BLOCK = 2048  # segments tested at once against all others (memory stays small)
+# KiCad joins Edge.Cuts ends up to 10 um apart: KiCad 10.0.6's DRC accepts a 9.9 um gap and
+# reports invalid_outline at 10.1 um (measured). Boards carry such gaps (CM5 MINIMA: 33 nm).
+CHAIN_TOLERANCE_NM = 10_000
 
 
 def outline_warning(problem: str, where: Point | None = None) -> str:
@@ -55,6 +58,68 @@ def outline_crossings(polygons: tuple[Polygon, ...] | list[Polygon]) -> list[tup
                 found[kind] = (round(point[0]), round(point[1]))
     problems = {"self": "Edge.Cuts outline crosses itself", "each other": "Edge.Cuts outlines cross each other"}
     return [(outline_warning(problems[kind], where), where) for kind, where in found.items()]
+
+
+def _near(a: Point, b: Point) -> bool:
+    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 <= CHAIN_TOLERANCE_NM ** 2
+
+
+def _nearest_part(remaining: list[list[Point]], end: Point) -> tuple[int, bool] | None:
+    """(index, reversed) of the stroke with an end nearest `end`, within the tolerance."""
+    best = None
+    for index, part in enumerate(remaining):
+        for flipped, point in ((False, part[0]), (True, part[-1])):
+            gap = (point[0] - end[0]) ** 2 + (point[1] - end[1]) ** 2
+            if gap <= CHAIN_TOLERANCE_NM ** 2 and (best is None or gap < best[0]):
+                best = (gap, index, flipped)
+    return None if best is None else best[1:]
+
+
+def stitch_outline(parts: list[tuple[Point, ...]], warnings: list[str], problems: list[Point]) -> list[Polygon]:
+    """Join Edge.Cuts strokes whose ends meet within KiCad's chaining tolerance; never
+    union or triangulate."""
+    remaining = [list(part) for part in parts if len(part) >= 2]
+    polygons: list[Polygon] = []
+    while remaining:
+        chain = remaining.pop()
+        turned = False  # stuck at one end: grow from the other before calling it open
+        while not (len(chain) >= 4 and _near(chain[-1], chain[0])):
+            match = _nearest_part(remaining, chain[-1])
+            if match is None and not turned:
+                chain.reverse()
+                turned = True
+                continue
+            if match is None:
+                warnings.append(outline_warning("open Edge.Cuts chain left out", chain[-1]))
+                problems += [chain[0], chain[-1]]  # both loose ends
+                break
+            index, flipped = match
+            part = remaining.pop(index)
+            chain.extend(list(reversed(part[:-1])) if flipped else part[1:])
+        else:
+            ring = tuple(chain[:-1])
+            if len(ring) >= 3:
+                polygons.append((ring,))
+    return polygons
+
+
+def finish_outline(polygons: list[Polygon], parts: list[tuple[Point, ...]], warnings: list[str],
+                   before: int) -> Outline:
+    """The board outline from its Edge.Cuts shapes, already turned into closed `polygons` and
+    open `parts` (lines, arcs and curves as points): the parts joined where their ends meet.
+    While anything is wrong (a warning added since `before` warnings) it also keeps every
+    stroke and problem spot, so the viewer can show where."""
+    problems: list[Point] = []
+    strokes = [ring + ring[:1] for polygon in polygons for ring in polygon] + [tuple(part) for part in parts]
+    polygons = list(polygons) + stitch_outline(parts, warnings, problems)
+    if not polygons:
+        warnings.append(outline_warning("no closed Edge.Cuts outline"))
+    for warning, where in outline_crossings(polygons):
+        warnings.append(warning)
+        problems.append(where)
+    if len(warnings) == before:
+        return Outline(tuple(polygons))
+    return Outline(tuple(polygons), tuple(strokes), tuple(problems))
 
 
 def arc_step(radius: float, tolerance_nm: int = 5_000) -> float:
