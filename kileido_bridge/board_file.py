@@ -59,9 +59,10 @@ def read(board_path, kicad_cli: str = "", python: str = "") -> model.BoardSnapsh
     with tempfile.TemporaryDirectory(prefix="kileido_board_") as folder:
         output = Path(folder) / "board.json"
         try:
-            result = subprocess.run([python, str(SCRIPT), str(board_path), str(output),
+            # -I and a folder of its own: the script imports nothing from where it is started
+            result = subprocess.run([python, "-I", str(SCRIPT), str(board_path), str(output),
                                      json.dumps(sorted(FLEX_LAYER_NAMES))],
-                                    capture_output=True, timeout=TIMEOUT_S,
+                                    capture_output=True, timeout=TIMEOUT_S, cwd=folder,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError) as exc:  # no such Python, or it ran out of time
             raise BoardFileError(f"KiCad could not read {board_path.name}: {exc}") from exc

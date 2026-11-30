@@ -181,6 +181,8 @@ def main():
             pass
         else:
             raise AssertionError("read a 400-digit lens")
+        broken.write_text(setup_text(), encoding="utf-8-sig")  # with a BOM (Windows PowerShell 5.1)
+        assert [entry["name"] for entry in studio_setup.read(broken)["cameras"]] == ["x"]
 
         # Saving checks as loading does: a setup that would not load again is not written.
         kept_text = (project / studio_setup.FILE_NAME).read_text(encoding="utf-8")
@@ -207,6 +209,24 @@ def main():
         (project / studio_setup.FILE_NAME).write_text(kept_text, encoding="utf-8")
         del scene[studio_setup.LOADED_KEY]
         assert studio_setup.load_with_boards() and studio_setup.problem[0] == ""
+        # Another board in the same folder owns the setup file: not loaded here, not overwritten.
+        (project / "other.kicad_pcb").write_text("", encoding="utf-8")
+        (project / studio_setup.FILE_NAME).write_text(json.dumps({**json.loads(kept_text), "board": "other.kicad_pcb"}),
+                                                      encoding="utf-8")
+        del scene[studio_setup.LOADED_KEY]
+        assert studio_setup.load_with_boards() == [] and "other.kicad_pcb's" in studio_setup.problem[0]
+        try:
+            bpy.ops.kileido.studio_save()
+        except RuntimeError as exc:
+            assert "other.kicad_pcb's" in str(exc), exc
+        else:
+            raise AssertionError("overwrote another board's setup")
+        # A board of another name that is not in the folder (a project made from a template
+        # renames its board): the setup is this board's.
+        (project / "other.kicad_pcb").unlink()
+        del scene[studio_setup.LOADED_KEY]
+        assert studio_setup.load_with_boards() and studio_setup.problem[0] == ""
+        (project / studio_setup.FILE_NAME).write_text(kept_text, encoding="utf-8")
         # Every camera its own PNG, also where file names ignore case; no frame number, no device name.
 
         class Named:

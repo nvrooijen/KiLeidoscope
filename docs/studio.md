@@ -91,7 +91,14 @@ render size, engine and samples to `kileidoscope-studio.json`, in the
 folder of the board's KiCad file. When the board opens in Blender with that
 file beside it, they load by themselves: each camera comes back where it was
 over the board, wherever the board stands in the scene. A camera with the
-same name is moved back; cameras the file doesn't name stay as they are.
+same name is moved back; cameras the file doesn't name stay as they are. A file
+that turns up beside the board later in the session (a `git pull`) loads at the
+next change from KiCad, once.
+
+One folder keeps one `kileidoscope-studio.json`. With two boards in one folder,
+the file is the board's it was saved for: the other board leaves it alone (the
+Studio column says whose it is, and **Save with board** will not overwrite it), so
+keep that board's cameras with **Export…**, or give it a folder of its own.
 
 That makes it part of a KiCad template. Set up the cameras on the template's
 board, save them with it, and keep the file in the template's folder: KiCad
@@ -202,7 +209,7 @@ run KiLeidoscope at all, most often a wrong path to `start.py` in the line. Keep
 
 If KiLeidoscope's Python is not found (a KiCad that has never loaded the
 plugin, such as a build server running only kicad-cli), set
-`KILEIDO_KICAD_PYTHON` to a Python that has KiCad's pcbnew and numpy. A KiCad
+`KILEIDO_KICAD_PYTHON` to the full path of a Python that has KiCad's pcbnew and numpy. A KiCad
 installed as a Flatpak keeps its Python inside the Flatpak, where Blender cannot
 start it; render a saved `.blend` there instead. Reading a board without KiCad
 uses KiCad's older Python API (pcbnew), which KiCad has marked as going away in

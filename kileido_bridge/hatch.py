@@ -23,7 +23,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -114,6 +113,31 @@ def bake(text: str, shapes) -> str:
     return text[:end] + "".join(added) + text[end:]
 
 
+def on_path(name: str) -> str:
+    """The program `name` in a folder of PATH, or "": never from the current folder, which
+    shutil.which and Windows look in first (a project folder could hold a program of that
+    name), and on Windows only an .exe that is not an empty Store alias."""
+    names = [f"{name}.exe"] if sys.platform == "win32" else [name]
+    here = os.getcwd()
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip().strip('"')
+        if not folder or not os.path.isabs(folder):
+            continue
+        try:
+            if os.path.samefile(folder, here):
+                continue
+        except OSError:  # not there
+            continue
+        for candidate in names:
+            path = Path(folder) / candidate
+            try:
+                if path.is_file() and path.stat().st_size > 0 and os.access(path, os.X_OK):
+                    return str(path)
+            except OSError:
+                continue
+    return ""
+
+
 def python_candidates(kicad_cli: str) -> list[str]:
     """Where KiCad's Python (the one with pcbnew) may be, from kicad-cli's path."""
     found = [os.environ.get("KILEIDO_KICAD_PYTHON", "")]
@@ -123,7 +147,7 @@ def python_candidates(kicad_cli: str) -> list[str]:
         contents = next((parent for parent in cli.parents if parent.name == "Contents"), None)
         if contents is not None:  # macOS: inside KiCad.app
             found.append(str(contents / "Frameworks" / "Python.framework" / "Versions" / "Current" / "bin" / "python3"))
-    found += ["/usr/bin/python3", shutil.which("python3") or "", sys.executable]  # Linux: the system's
+    found += ["/usr/bin/python3", on_path("python3"), sys.executable]  # Linux: the system's
     return [path for path in dict.fromkeys(found) if path and Path(path).is_file()]
 
 
@@ -131,7 +155,9 @@ def find_python(kicad_cli: str) -> str:
     """The first candidate that imports pcbnew, or ""."""
     for path in python_candidates(kicad_cli):
         try:
-            result = subprocess.run([path, "-c", "import pcbnew"], capture_output=True, timeout=60,
+            # -I: nothing from the folder it runs in (a pcbnew.py there) nor PYTHONPATH; Python 3.4+
+            result = subprocess.run([path, "-I", "-c", "import pcbnew"], capture_output=True, timeout=60,
+                                    cwd=tempfile.gettempdir(),
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError):
             continue
@@ -145,8 +171,8 @@ def compute(python: str, text: str) -> dict:
     with tempfile.TemporaryDirectory(prefix="kileido_hatch_") as directory:
         board = Path(directory) / "board.kicad_pcb"
         board.write_text(text, encoding="utf-8")
-        result = subprocess.run([python, "-c", SCRIPT, str(board)], capture_output=True, timeout=TIMEOUT_S,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        result = subprocess.run([python, "-I", "-c", SCRIPT, str(board)], capture_output=True, timeout=TIMEOUT_S,
+                                cwd=directory, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode != 0:
         raise RuntimeError(result.stderr.decode("utf-8", "replace")[-300:])
     return shapes_from(json.loads(result.stdout), text)

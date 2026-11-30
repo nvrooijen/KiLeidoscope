@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import sys
 from pathlib import Path
 
@@ -36,7 +35,8 @@ def _read(args: argparse.Namespace):
     """(snapshot, saved board path): the saved board named by --board, else the board open in KiCad."""
     if args.board is not None:
         from . import board_file
-        return board_file.read(args.board, kicad_cli=shutil.which("kicad-cli") or ""), str(args.board.resolve())
+        from .hatch import on_path  # PATH only, never the current folder
+        return board_file.read(args.board, kicad_cli=on_path("kicad-cli")), str(args.board.resolve())
     from .kicad_reader import connect_board, read_snapshot, saved_board_path
     board = connect_board(timeout_ms=args.timeout_ms)
     return read_snapshot(board), saved_board_path(board)

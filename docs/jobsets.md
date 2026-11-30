@@ -115,7 +115,7 @@ template shared with someone else needs theirs at the start of the line.
 
 - If KiLeidoscope's Python is not found (a KiCad that has never loaded the
   plugin, such as a build server), set the environment variable
-  `KILEIDO_KICAD_PYTHON` to a Python that has KiCad's pcbnew and numpy. More in
+  `KILEIDO_KICAD_PYTHON` to the full path of a Python that has KiCad's pcbnew and numpy. More in
   the [studio guide](studio.md#what-it-reads-and-when-it-fails).
 
 The board is read as it is saved: save it in KiCad before you generate.

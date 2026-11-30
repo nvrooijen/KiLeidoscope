@@ -250,7 +250,8 @@ def read(path):
     """A setup file, checked (`_check`): ValueError when it is not one, or holds a value
     it may not."""
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"), parse_constant=_not_a_number)  # NaN, Infinity
+        # utf-8-sig: a file saved with a BOM (Windows PowerShell 5.1, older Notepad) reads too
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"), parse_constant=_not_a_number)  # NaN, Infinity
         if not isinstance(data, dict) or not isinstance(data.get("kileidoscope_studio"), int):
             raise ValueError("not a KiLeidoscope studio setup")
         _check(data)
@@ -356,12 +357,33 @@ def _note_loaded(scene, path):
     scene[LOADED_KEY] = json.dumps(sorted(_loaded(scene) | {_key(path)}))
 
 
+def owner_elsewhere(path, data, board_name):
+    """The other board a setup beside `board_name` was saved for, when that board is in the
+    same folder, else "". One folder keeps one setup file: two boards there would share it.
+    A setup saved for a board that is not there (a project made from a template renames its
+    board) is this board's."""
+    saved = data.get("board") or ""
+    if not saved or not board_name or saved.casefold() == board_name.casefold():
+        return ""
+    return saved if (Path(path).parent / saved).is_file() else ""
+
+
 def save_with_board(scene):
     """Save the setup beside the picked board. Returns (path, cameras saved); path None
-    when the board has no saved file to keep it beside."""
+    when the board has no saved file to keep it beside. ValueError, and nothing written,
+    when the setup file there belongs to another board in the same folder."""
     path = board_file()
     if path is None:
         return None, 0
+    slot = _frame_slot()
+    if path.is_file():
+        try:
+            other = owner_elsewhere(path, read(path), boards[slot].board_name)
+        except (OSError, ValueError):  # a setup that does not read is replaced
+            other = ""
+        if other:
+            raise ValueError(f"the {FILE_NAME} in this folder is {other}'s, another board here; "
+                             f"save this board's with Export instead")
     count = write(path, scene)
     _note_loaded(scene, path)  # this scene has it already: not loaded over it again
     return path, count
@@ -383,6 +405,9 @@ def load_with_boards(scene=None):
         _note_loaded(scene, path)  # first: a file that doesn't read is not tried after every edit
         try:
             data = read(path)
+            other = owner_elsewhere(path, data, boards[slot].board_name)
+            if other:
+                raise ValueError(f"it is {other}'s, another board in this folder (Import loads it anyway)")
         except (OSError, ValueError) as exc:
             problem[0] = f"{path.name} beside {boards[slot].board_name or 'the board'}: {exc}"
             print(f"KiLeidoscope: studio setup {path} not loaded: {exc}", flush=True)
@@ -491,13 +516,9 @@ def banner(version):
 
 
 def _print_banner():
+    """Blender's Python writes UTF-8 to any console or log, so the box drawing always prints."""
     from . import VERSION  # the package imports this module
-    text = banner(VERSION)
-    try:
-        text.encode(sys.stdout.encoding or "ascii")
-    except (LookupError, UnicodeEncodeError):  # a console or log that can't show the box drawing
-        text = text.translate(str.maketrans("╭╮╰╯─│", "++++-|")).replace("©", "(c)")
-    print(text, flush=True)
+    print(banner(VERSION), flush=True)
 
 
 def _say(text, error=False):
@@ -563,7 +584,12 @@ def read_board_file(path):
         cli = ""
     python = kicad_cli.kicad_python(cli)
     if not python:
-        raise BoardReadError("no KiCad Python with pcbnew and numpy was found; set KILEIDO_KICAD_PYTHON to it")
+        given = os.environ.get("KILEIDO_KICAD_PYTHON", "")
+        if given:
+            raise BoardReadError(f"KILEIDO_KICAD_PYTHON is {given!r}: not the full path of a Python with KiCad's "
+                                 f"pcbnew and numpy")
+        raise BoardReadError("no KiCad Python with pcbnew and numpy was found; set KILEIDO_KICAD_PYTHON to its "
+                             "full path")
     root = Path(__file__).resolve().parents[2]  # the KiLeidoscope folder: the bridge is beside the add-on
     # The bridge's KiCad Python: the same one. UTF-8 both ways: a Windows Python writes its pipes
     # in the ANSI code page, and a board's name with an accent would hide why a read failed.
@@ -607,18 +633,24 @@ def load_board(path):
     if problems:
         raise ExportError("; ".join(problems))
     kept = board_file(1)
+    setup_data = None
     if kept is not None and kept.is_file():
         try:
-            data = read(kept)
+            setup_data = read(kept)
         except (OSError, ValueError) as exc:
             raise SetupError(f"{kept}: {exc}") from None
-        placed = apply(data, scene, 1)
+        other = owner_elsewhere(kept, setup_data, boards[1].board_name)
+        if other:  # the folder's setup is another board's: this one renders as without one
+            _say(f"{kept.name} here is {other}'s, another board in this folder: not used for this board")
+            setup_data = None
+    if setup_data is not None:
+        placed = apply(setup_data, scene, 1)
         _note_loaded(scene, kept)
         _settle()  # its solder paste switched on builds the solder
         _say(f"studio setup {kept.name}: {len(placed)} camera{'s' if len(placed) != 1 else ''}")
     else:
         camera.frame(rotation=camera.DEFAULT_ROTATION)
-        _say(f"no {FILE_NAME} beside the board: the KiLeidoscope camera frames it")
+        _say(f"no {FILE_NAME} of this board beside it: the KiLeidoscope camera frames it")
     return warnings
 
 
