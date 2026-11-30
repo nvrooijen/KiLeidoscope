@@ -15,7 +15,7 @@ from mathutils import Vector
 
 from . import (cosmetics, cut, edge_plating, findings, findings_draw, focus, fold, footprints, highlight, holes, ims,
                laminate, layers, lighting, materials, models, nodes, parts, phase, poses, protection, render_depth,
-               saved, solder, studio, transform)
+               saved, solder, studio, transform, undo, wires)
 from . import kicad_app
 from .client import FrameDecoder
 from .objects import (OUTLINE, VIEW_CLIP_START_M, ensure_groups, hide, lookup, outline_bounds, owned_object,
@@ -28,6 +28,9 @@ from .state import board
 
 MIN_TRANSPARENT_BOUNCES = 32
 SECTION_INPUTS = ("board", "layer_data", "appearance", "stackup")  # frames the cut plane's section reads
+# Frames that change the board's Blender data: counted (undo.stamp), so an undo that takes one back asks
+# KiCad for the board again
+CHANGING = ("board", "layer_data", "appearance", "footprints", "stackup", "snapshot_end", "flex", "export")
 PLATED_WALL_INSET_M = 5e-6  # a plated drill wall stands this far inside its drill: clear of a board edge
                            # that follows the drill (a castellation drawn as a notch)
 
@@ -96,6 +99,8 @@ def apply_frame(header, arrays):
         cut.invalidate()
         laminate.update_bands()
         edge_plating.invalidate()
+    if message_type in CHANGING:
+        undo.stamp()
     studio.note_frame(message_type)  # studio add-ons: an update arrived
 
 
@@ -151,6 +156,12 @@ def _end_snapshot():
         elif obj.get("kls_cosmetic_layer") is not None:
             if obj.get("kls_board_path") != board.board_path:
                 set_visible(obj, False)
+        elif obj.get(wires.FOOTPRINT) is not None or obj.get("kls_wire_end_source") is not None:
+            # a wire's (or a wire library's item on it, its mesh the library's): wires.refresh below
+            # keeps it where its inputs did not change, builds it anew where they did, or takes it away.
+            # Emptied here, every wire was built anew on each snapshot, and an undo past one crashed
+            # Blender 5.1.0 (the replaced meshes)
+            continue
         elif obj.type == "MESH":
             obj.data.clear_geometry()
         else:
@@ -165,6 +176,7 @@ def _end_snapshot():
             layers.refresh(row)
     lighting.ensure_studio_lights()
     refresh_ims_warnings()
+    wires.refresh()  # after the sweep above, which empties what the snapshot did not touch
     parts.refresh(settle=False)  # library parts for the footprints; X-ray and the cut below take them in
     focus.refresh()
     cut.refresh()
@@ -482,6 +494,8 @@ def _apply_drills(header, arrays):
             set_visible(obj, False)
     rows = np.asarray(hole_rows, dtype=np.float64).reshape(-1, 6)
     holes.set_pads(rows[:, :2], rows[:, 2:4], rows[:, 4], rows[:, 5])
+    if not board.in_snapshot:  # wires stand in the drills (a snapshot builds them at its end)
+        wires.refresh()
 
 
 def _apply_solder(header, arrays):

@@ -18,6 +18,7 @@ import hmac
 import json
 import math
 import struct
+from collections import defaultdict
 
 import numpy as np
 
@@ -240,11 +241,17 @@ def outline_message(snapshot: model.BoardSnapshot, revision: int) -> bytes:
 
 
 def footprints_message(snapshot: model.BoardSnapshot, revision: int) -> bytes:
+    """Every footprint with its placement, models and identity, and all its pads, SMD and
+    drilled alike: [pad id, number, net] each, in the board's order (`pads`)."""
+    pads = defaultdict(list)
+    for pad in snapshot.pads:
+        if pad.footprint_id:
+            pads[pad.footprint_id].append([pad.id, pad.number, pad.net])
     return encode_frame({"type": "footprints", "revision": revision, "footprints": [
         {"id": f.id, "ref": f.reference, "x": f.pos[0], "y": f.pos[1], "rot": f.rotation_rad,
          "side": f.side, "bbox_nm": f.bbox_nm, "model_paths": f.model_paths,
          "model_visible": f.model_visible, "dnp": f.dnp, "lib_id": f.lib_id, "value": f.value,
-         "fields": f.fields, "pins": f.pins}
+         "fields": f.fields, "pins": f.pins, "pads": pads.get(f.id, [])}
         for f in snapshot.footprints]})
 
 

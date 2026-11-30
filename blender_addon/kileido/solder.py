@@ -49,6 +49,14 @@ from .placement import stencil_thickness
 from .state import board, boards, each_loaded, using
 
 CONTACTS = "contacts"  # a parts pack's terminations and leads (kls_role)
+WIRE_FOOTPRINT = "kls_wire_fp_id"  # on a wire's objects (wires.py): its footprint; its conductor is a pin
+WIRE_KEY = "kls_wire_key"  # what a wire's mesh was built from (wires.py)
+WIRE_FLAT = "kls_wire_flat"  # on a flat wire's objects (wires.py): its SMD pad takes a hand-soldered joint
+HAND = "HAND"  # the hand-soldered joints' entry in `_s().sides`
+HAND_NAME = "KLS hand solder"
+# A hand-soldered joint's solder, as a layer this thick over its pad: a soldering iron and wire
+# leave several times what a stencil prints (0.12 mm of paste, about half of it metal)
+HAND_SOLDER_M = 0.2e-3
 MAX_GAP_M = 0.3e-3  # metal further out than this is not wetted (a toroid's winding, a shield can)
 RAY_START_M = 20e-6  # rays start this far under the paste's plane (3 um over the copper), inside the
                      # copper: a lead seated on the copper is hit from below, not from inside
@@ -94,7 +102,9 @@ MAX_THT_CLIMB_M = 1.0e-3
 PIN_HITS = 0.75  # of the rays across a hole that must meet metal for a pin to be in it
 PIN_SLACK_M = 0.05e-3  # past the hole's wall, a ray may still meet the pin (a model's pin a bit large)
 PIN_REACH_M = 10e-3  # how far along a pin its end is looked for
-PIN_INSET_M = 20e-6
+PIN_INSET_M = 20e-6  # the fillets' tips this far inside the pin: on its face, the two flickered
+PIN_CLEAR_M = 10e-6  # the barrel's wall along the pin this far outside it: a cut shows the pin's own section
+IN_PIN = "kls_in_pin"  # a face attribute of the joints: 1 on faces at and along the pin (cut.inside_as_section)
 FOLLOW_STEPS = 8  # from mid-board to a face, following a slanting pin (a step well under its width)
 FACE_PROBE_M = 50e-6  # each face's fillet hugs the pin where it is this far inside the board
 FACE_HITS = 0.25  # of the rays from inside a pin near a face (boxed in by it: `_pin_middle`) that must meet it;
@@ -263,6 +273,13 @@ def refresh():
             if show:
                 _build_through_hole(obj, parts, named)
             set_visible(obj, show)
+        flat = show and any(item.get(WIRE_FLAT) for item in named.values())
+        obj = named.get(owned_name(HAND_NAME)) or (owned_object(HAND_NAME) if flat else None)
+        if obj is not None:
+            obj["kls_reflowed_side"] = HAND
+            if show:
+                _build_hand(obj, parts, named)
+            set_visible(obj, show)
 
 
 @contextlib.contextmanager
@@ -412,7 +429,8 @@ def _place(mesh, last, entries):
         starts[pad_id] = count
         triangles.append(tris + count)
         count += len(verts)
-    _write(mesh, vertices, triangles, [entries[pad_id]["kept"][2] for pad_id in order])
+    _write(mesh, vertices, triangles, [entries[pad_id]["kept"][2] for pad_id in order],
+           [entries[pad_id].get("in_pin") for pad_id in order])
     co = np.vstack(vertices) if vertices else np.empty((0, 3))
     return {"order": order, "faces": faces, "sizes": sizes, "co": co, "starts": starts, "count": len(co),
             "polygons": len(mesh.polygons), "rewritten": True}
@@ -573,7 +591,8 @@ def _shape(obj):
     if obj.type == "MESH":
         mesh = obj.data
         return ([slot.material for slot in obj.material_slots],
-                (mesh.as_pointer(), mesh.name, len(mesh.vertices), len(mesh.polygons)), lambda: _mesh_arrays(mesh))
+                (mesh.as_pointer(), mesh.name, len(mesh.vertices), len(mesh.polygons), obj.get(WIRE_KEY)),
+                lambda: _mesh_arrays(mesh))  # (a wire's mesh is built again in place: its key tells)
     if obj.type not in SHAPED:
         return None
     evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
@@ -665,6 +684,12 @@ def _parts(objects=None):
     world_to_root = poses.to_root()
     for obj in tuple(board.collection.all_objects) if objects is None else objects:
         footprint_id = obj.get("kls_model_fp_id")
+        wire = footprint_id is None and obj.get(WIRE_FOOTPRINT) is not None  # a wire (wires.py): no model part
+        if wire and (obj.get("kls_wire_piece") in ("end", "cable", "path", "cable path", "along", "housing")
+                     or obj.get("kls_wire_plug")):  # no pins (a plugged housing's wire: in its contact, not a hole)
+            continue
+        if wire:
+            footprint_id = obj[WIRE_FOOTPRINT]
         if footprint_id is None or obj.type not in SHAPED:
             continue
         pointer = (obj.as_pointer(), obj.name)
@@ -675,11 +700,13 @@ def _parts(objects=None):
         matrix = np.array(poses.in_root(obj, world_to_root), dtype=np.float64)
         # a model scaled to nothing holds no solder (and has no inverse); a part's field lines,
         # shown or not, are no part of its body (as for collisions and selection boxes)
-        visible = (obj.name in bound and obj.get("kls_role") != "field" and models.model_is_visible(frame, obj)
+        visible = ((not obj.hide_get() if wire else
+                    obj.name in bound and obj.get("kls_role") != "field" and models.model_is_visible(frame, obj))
                    and abs(np.linalg.det(matrix[:3, :3])) > 1e-30)
+        # a wire's settings (wires.py) change its mesh without anything else here changing
         now = (visible, obj.data.as_pointer(), matrix.tobytes(),
                tuple(slot.material.as_pointer() if slot.material else 0 for slot in obj.material_slots),
-               obj.get("kls_role"))
+               obj.get("kls_role"), obj.get(WIRE_KEY))
         if now[0]:
             members.setdefault(footprint_id, []).append((now, obj, matrix))
         known = _s().known.get(pointer)
@@ -903,14 +930,15 @@ def _grid(rings, area, starts, ends, target):
     return np.concatenate((grid, row[good])), np.concatenate((edge, row_edge[good])), spacing
 
 
-def _metal(grid, outward, matrix, parts, heights=True, spacing=0.0):
+def _metal(grid, outward, matrix, parts, heights=True, spacing=0.0, gap=MAX_GAP_M):
     """Per point, how far out from the copper the nearest metal is (inf: none within
     MAX_GAP_M), and how high that metal reaches (its top, looking back from MAX_CLIMB_M
     further out): solder climbs a lead no higher than the lead. Only the same piece of metal
     counts (`_pieces`): a crystal's lid or seal ring over its terminations is not their top.
     Metal behind the part's body (`_Body`: a crystal's lid over its ceramic) is out of reach,
     for both. `parts`: those over the aperture (`_over`); `heights` False: the gaps alone
-    (the tops all 0); `spacing`: the grid's (how far round a fused top `_local_top` looks)."""
+    (the tops all 0); `spacing`: the grid's (how far round a fused top `_local_top` looks);
+    `gap`: how far out metal is looked for (MAX_GAP_M)."""
     gaps = np.full(len(grid), np.inf)
     tops = np.zeros(len(grid))
     if not len(grid) or not parts:
@@ -919,7 +947,7 @@ def _metal(grid, outward, matrix, parts, heights=True, spacing=0.0):
     origins = (local @ matrix.T)[:, :3]
     direction = matrix[:3, :3] @ np.array((0.0, 0.0, outward))
     direction /= np.linalg.norm(direction)
-    reach = RAY_START_M + MAX_GAP_M
+    reach = RAY_START_M + gap
     above = reach + MAX_CLIMB_M
     radius = max(LOCAL_TOP_M, 1.5 * spacing)
     for tree, part_matrix, inverse, *_, pieces, body, _side in parts:
@@ -1098,7 +1126,7 @@ def _triangulate(rings, grid, spacing):
     return xy, triangles, source, bottom
 
 
-def _outline(grid, edge, gaps, tops, under, spacing, starts, ends, outward, matrix, parts):
+def _outline(grid, edge, gaps, tops, under, spacing, starts, ends, outward, matrix, parts, max_gap=MAX_GAP_M):
     """The grid with points added on the metal's real outline, between each point under the
     metal at its edge and the free point nearest it (OUTLINE_HALVINGS): the solder meets the
     metal along that line, not along the grid's staircase round it. (grid, edge, gaps, tops,
@@ -1115,7 +1143,7 @@ def _outline(grid, edge, gaps, tops, under, spacing, starts, ends, outward, matr
     for _ in range(OUTLINE_HALVINGS):
         middle = 0.5 * (low + high)
         probe = _metal(inside + (outside - inside) * middle[:, None], outward, matrix, parts, False)[0]
-        metal = probe <= MAX_GAP_M
+        metal = probe <= max_gap
         low, high = np.where(metal, middle, low), np.where(metal, high, middle)
         met = np.where(metal, probe, met)
     outline = inside + (outside - inside) * low[:, None]
@@ -1172,20 +1200,25 @@ def _soft_min(a, b):
         return np.nan_to_num((np.maximum(a, 1e-30) ** -SOFT_MIN + np.maximum(b, 1e-30) ** -SOFT_MIN) ** (-1.0 / SOFT_MIN))
 
 
-def _aperture(rings, outward, matrix, parts, volume_per_area, target):
+def _aperture(rings, outward, matrix, parts, volume_per_area, target, max_gap=MAX_GAP_M):
     """One aperture's solder: (vertices (n, 3), triangles, smooth flag per triangle, metal
-    found, grid points), or None for an empty aperture. `target`: grid points to aim for."""
+    found, grid points, per triangle whether it lies under the metal: inside it where the
+    solder meets it), or None for an empty aperture. `target`: grid points to aim for;
+    `max_gap`: how far over the pad metal still counts as over it."""
     area = sum(-abs(_area(points)) if hole else abs(_area(points)) for points, hole in rings)
     if area <= 0:
         return None
     starts, ends = _segments(rings)
     grid, edge, spacing = _grid(rings, area, starts, ends, target)
-    gaps, tops = _metal(grid, outward, matrix, parts, spacing=spacing)
-    under = gaps <= MAX_GAP_M
+    # with a small `max_gap` (a round wire), metal is looked for as high as solder climbs: the
+    # wire's underside caps the solder beside it
+    gaps, tops = _metal(grid, outward, matrix, parts, spacing=spacing,
+                        gap=MAX_GAP_M if max_gap >= MAX_GAP_M else MAX_CLIMB_M)
+    under = gaps <= max_gap
     wetted = bool(under.any())
     if wetted and not under.all():
         grid, edge, gaps, tops, under = _outline(grid, edge, gaps, tops, under, spacing, starts, ends, outward,
-                                                 matrix, parts)
+                                                 matrix, parts, max_gap)
     xy, triangles, source, flat = _triangulate(rings, grid, spacing)
     if not len(triangles):
         return None
@@ -1275,6 +1308,11 @@ def _aperture(rings, outward, matrix, parts, volume_per_area, target):
     scale = free_before / free_after if free_after > 0 else 1.0
     height = np.where(free_v, np.minimum(smoothed * scale, cap_v),
                       np.where(edge_v, np.clip(smoothed, held, height), height))
+    # Beside the metal but under it (a round wire's underside, over the pad past where it sits
+    # on it: only with a `max_gap` under MAX_GAP_M), no higher than the metal: the solder fills
+    # the wedge under it and meets it from below, never inside it
+    over = free_v & np.isfinite(per_vertex(gaps, np.inf))
+    height = np.where(over, np.minimum(height, per_vertex(gaps, np.inf) - TOP_INSET_M), height)
     # Top faces turn outward, the flat bottom on the copper (the edge vertices, height 0) inward.
     top = np.where(((signed < 0) != (outward < 0))[:, None], triangles[:, ::-1], triangles)
     corners = xy[flat]
@@ -1284,7 +1322,8 @@ def _aperture(rings, outward, matrix, parts, volume_per_area, target):
     vertices = np.column_stack((xy, outward * height))
     tris = np.vstack((top, bottom))
     smooth = np.concatenate((np.ones(len(top), bool), np.zeros(len(bottom), bool)))
-    return vertices, tris, smooth, wetted, len(grid)
+    under_metal = np.concatenate((under_v[top].any(axis=1), np.zeros(len(bottom), bool)))
+    return vertices, tris, smooth, wetted, len(grid), under_metal
 
 
 # --- Through-hole ---------------------------------------------------------------------------
@@ -1334,7 +1373,8 @@ def _build_through_hole(obj, parts, named):
         joint = _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs,
                       (lambda owner=owner: _own_parts(owner, named, owned)) if owner else None)
         entries[pad_id] = {"shape": shape, "low": low, "high": high, "kept": joint,
-                           "vertices": None if joint is None else joint[0]}
+                           "vertices": None if joint is None else joint[0],
+                           "in_pin": None if joint is None else joint[3]}
     layout = _place(obj.data, last, entries)
     _s().sides[THT] = {"settings": (z_top, z_bottom), "entries": entries, "generation": _s().generation, **layout}
     _use_solder_material(obj)
@@ -1367,7 +1407,7 @@ def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None):
     limit = 0.5 * float(np.ptp(outline, axis=0).max())
     # Each face's fillet about the pin where it leaves that face (a snap-in leg slants
     # through the hole, pressed against its wall); as at mid-board where it is not found there
-    centres, walls, radii, reach = {}, {}, {}, {}
+    centres, walls, radii, reach, clears, surfaces = {}, {}, {}, {}, {}, {}
     for face, z, end in (("top", z_top - FACE_PROBE_M, 4), ("bottom", z_bottom + FACE_PROBE_M, 5)):
         found = _pin_face(tree, matrix, inverse, middle, mid, centre, z, outline, unit, limit)
         if found is None:
@@ -1376,8 +1416,12 @@ def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None):
         else:
             centres[face], walls[face], radii[face] = found[1:4]
             reach[face] = found[end] - FACE_PROBE_M  # the pin past the face
-        # the solder's inner wall a little inside the pin: on its face, the two flickered
+        # the fillets' tips a little inside the pin: on its face, the two flickered; the wall
+        # along the pin between them a little outside it, so a cut shows the pin's own
+        # section, not the solder's wall facing it
         most = np.maximum(walls[face] - 1e-6, 0.5 * walls[face])  # inside the wall, even a pin nearly on it
+        clears[face] = np.clip(radii[face] + PIN_CLEAR_M, np.minimum(1e-6, most), most)
+        surfaces[face] = np.clip(radii[face], np.minimum(1e-6, most), most)  # where each fillet ends
         radii[face] = np.clip(radii[face] - PIN_INSET_M, np.minimum(1e-6, most), most)
     pads = {"top": _radial(centres["top"], rings[0], unit), "bottom": _radial(centres["bottom"], rings[1], unit)}
     climbs, fillets = {}, {}
@@ -1391,9 +1435,11 @@ def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None):
         # real joint. Per direction, its edge (k = 0) in to the pin (k = 1)
         width = max(float(np.min(edge - radii[face])), MIN_FILLET_M)
         fillets[face] = np.minimum(_grown(unit, radii[face], (1.0 - steps) * width), edge[:, None])
+        # its last point on the pin's surface, not in it: a cut shows no fillet crossing the pin
+        fillets[face][:, -1] = np.minimum(surfaces[face], fillets[face][:, -2])
         share = PART_SIDE_CLIMB if face == side else SOLDER_SIDE_CLIMB
         climbs[face] = max(WET_FILM_M, min(share * width, 0.8 * reach[face], MAX_THT_CLIMB_M))
-    return _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs)
+    return _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs, clears)
 
 
 def _own_parts(footprint_id, named, owned):
@@ -1441,6 +1487,50 @@ def _grown(unit, radius, widths):
         at = (out * (unit @ along.T)[:, :, None] - (corners * along).sum(axis=1)[None, :, None]) / length[None, :, None]
     bands = np.where((facing > 1e-12) & (at >= 0) & (at <= 1), out, -np.inf)
     return np.maximum(np.maximum(discs.max(axis=1), bands.max(axis=1)), radius[:, None])
+
+
+def _build_hand(obj, parts, named):
+    """Hand-soldered joints: each SMD pad a flat wire lies on (wires.py, WIRE_FLAT), solder
+    over the pad's own copper outline (KiCad's wire pads have no paste opening), HAND_SOLDER_M
+    of it, which wets the wire's conductor as the reflowed solder wets a lead (`_aperture`).
+    Into `obj`, in the board root's space."""
+    started = time.perf_counter()
+    obj.location = (0.0, 0.0, 0.0)
+    obj.rotation_euler = (0.0, 0.0, 0.0)
+    wired = {item.get("kls_wire_pad"): item.get("kls_side", "top") for item in named.values()
+             if item.get(WIRE_FLAT) and item.get("kls_role") == CONTACTS and not item.hide_get()}
+    lows = np.array([part[3] for part in parts]).reshape(-1, 3)
+    highs = np.array([part[4] for part in parts]).reshape(-1, 3)
+    entries = {}
+    for layer, side, outward in (("F.Cu", "top", 1.0), ("B.Cu", "bottom", -1.0)):
+        pads = named.get(owned_name(f"KLS {layer} pads"))
+        if pads is None or side not in wired.values():
+            continue
+        matrix = np.array(poses.in_root(pads), dtype=np.float64)  # the pads' plane, on the copper's outer face
+        matrix[2, 3] = transform.copper_z(layer, "drills", board.heights)
+        for pad_id, rings in _apertures(pads):
+            if wired.get(pad_id) != side:
+                continue
+            low, high = _column(rings, outward, matrix)
+            over = [parts[index] for index in np.flatnonzero(np.all(highs >= low, axis=1) & np.all(lows <= high, axis=1))]
+            # only metal on the pad counts as over it: a round wire's sides are what the fillet climbs
+            kept = _aperture(rings, outward, matrix, over, HAND_SOLDER_M, TARGET_POINTS, GAP_FILL_M)
+            if kept is not None:
+                kept = (kept[0] @ matrix[:3, :3].T + matrix[:3, 3], *kept[1:])
+            # its faces under the wire, raised into it where they meet it: see-through in a cut
+            entries[pad_id] = {"kept": kept, "vertices": None if kept is None else kept[0],
+                               "in_pin": None if kept is None else kept[5]}
+    layout = _place(obj.data, _s().sides.get(HAND), entries)
+    _s().sides[HAND] = {"entries": entries, "generation": _s().generation, **layout}
+    _use_solder_material(obj)
+    _note(HAND, ms=(time.perf_counter() - started) * 1000,
+          joints=sum(entry["kept"] is not None for entry in entries.values()))
+
+
+def pad_rings(obj):
+    """Each pad's outline on one copper layer (`obj`, its pads object): {pad id: its
+    largest outer ring (n, 2), in the object's coordinates} (wires.py's flat wires)."""
+    return _pad_rings(obj)
 
 
 def _pad_rings(obj):
@@ -1593,13 +1683,16 @@ def _pin_from(tree, inverse, origin, outline, unit, inside=False):
     return hits, origin[:2], wall, radius, ends[0], ends[1]
 
 
-def _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs):
+def _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs, clears=None):
     """A through-hole joint as one closed solid: per direction a profile (distance, height)
     up the barrel's wall, out over the solder-side pad, a thin film in to where the fillet
     starts, the fillet up to the pin (`fillets`: per direction its distances, edge to pin),
     along the pin, the part-side fillet and film, back over that pad; the profiles joined
     around the hole. Each face's distances are from its own centre (`centres`: where the pin
-    leaves that face), as are its `walls` (the drill's), `radii` (the pin's) and pads."""
+    leaves that face), as are its `walls` (the drill's), `radii` (the pin's, where the
+    fillets end) and pads. `clears`: how far out the wall along the pin runs between the
+    fillets' tips (just outside the pin, so a cut shows the pin's section), else `radii`."""
+    clears = clears if clears is not None else radii
     steps = np.arange(THT_STEPS + 1) / THT_STEPS
     count = len(unit)
     columns = [("top", walls["top"], z_top), ("bottom", walls["bottom"], z_bottom),
@@ -1607,6 +1700,13 @@ def _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs):
     for index, k in enumerate(steps):  # the bottom fillet: from its edge in to the pin, rising (down)
         columns.append(("bottom", fillets["bottom"][:, index],
                         z_bottom - (WET_FILM_M + (climbs["bottom"] - WET_FILM_M) * k * k)))
+    # The fillets end on the pin's surface; flat at each tip, in to just inside the pin (the
+    # solder's edge inside it: on its face, the two flickered), out to just outside it, and
+    # along it tip to tip
+    columns.append(("bottom", radii["bottom"], z_bottom - climbs["bottom"]))
+    columns.append(("bottom", clears["bottom"], z_bottom - climbs["bottom"]))
+    columns.append(("top", clears["top"], z_top + climbs["top"]))
+    columns.append(("top", radii["top"], z_top + climbs["top"]))
     for index, k in enumerate(steps):  # the top fillet: from the pin out to its edge
         columns.append(("top", fillets["top"][:, THT_STEPS - index],
                         z_top + WET_FILM_M + (climbs["top"] - WET_FILM_M) * (1 - k) ** 2))
@@ -1626,15 +1726,20 @@ def _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs):
     segment = np.concatenate((k.ravel(), k.ravel()))
     # smooth: the fillets and the films on the pads' corners (flat, their quads facet)
     fillet = (((segment >= 2) & (segment < 3 + THT_STEPS)) |
-              ((segment >= 4 + THT_STEPS) & (segment < 5 + 2 * THT_STEPS)))
+              ((segment >= 8 + THT_STEPS) & (segment < 9 + 2 * THT_STEPS)))
+    # the faces at and along the pin between the fillets' ends: in a cut they would cross the
+    # pin's own section (see-through there: IN_PIN)
+    in_pin = (segment >= 3 + THT_STEPS) & (segment <= 7 + THT_STEPS)
     corners = vertices[triangles]
     volume = np.einsum("ij,ij->i", corners[:, 0], np.cross(corners[:, 1], corners[:, 2])).sum()
     if volume < 0:  # faces turn out of the solid
         triangles = triangles[:, ::-1]
-    return vertices, triangles, fillet
+    return vertices, triangles, fillet, in_pin
 
 
-def _write(mesh, vertices, triangles, smooth):
+def _write(mesh, vertices, triangles, smooth, in_pin=()):
+    """The solder's faces into `mesh`; `in_pin`, per pad its faces at the pin or None (an
+    aperture's), the IN_PIN attribute when any pad has it."""
     mesh.clear_geometry()
     if not vertices:
         mesh.update()
@@ -1649,4 +1754,8 @@ def _write(mesh, vertices, triangles, smooth):
     mesh.polygons.foreach_set("loop_start", np.arange(0, tris.size, 3, dtype=np.int32))
     mesh.polygons.foreach_set("loop_total", np.full(len(tris), 3, np.int32))
     mesh.polygons.foreach_set("use_smooth", np.concatenate(smooth))
+    if any(flags is not None for flags in in_pin):
+        values = np.concatenate([np.zeros(len(tris), np.float32) if flags is None else flags.astype(np.float32)
+                                 for flags, tris in zip(in_pin, triangles)])
+        mesh.attributes.new(IN_PIN, "FLOAT", "FACE").data.foreach_set("value", values)
     mesh.update(calc_edges=True)

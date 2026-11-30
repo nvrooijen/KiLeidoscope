@@ -482,9 +482,16 @@ def main():
     bpy.context.view_layer.update()
     solder.refresh()
     assert solder.last_build()["joints"] == 1
-    inner = coordinates(objects[joint]).reshape(solder.THT_ANGLES, -1, 3)[:, 3 + solder.THT_STEPS:5 + solder.THT_STEPS, :2]
+    profiles = coordinates(objects[joint]).reshape(solder.THT_ANGLES, -1, 3)
+    inner = profiles[:, [3 + solder.THT_STEPS, 8 + solder.THT_STEPS], :2]  # the fillets' ends, on the blade
     assert (np.abs(inner[..., 0] - x) <= 0.85e-3 + 1e-6).all(), np.abs(inner[..., 0] - x).max()
     assert ((inner[..., 1] - y >= 0.05e-3 - 1e-6) & (inner[..., 1] - y <= 0.45e-3 + 1e-6)).all(), np.ptp(inner[..., 1])
+    # between them, the wall along the blade just outside it (a cut shows the blade's own section)
+    along = profiles[:, 5 + solder.THT_STEPS:7 + solder.THT_STEPS, :2]
+    clear = solder.PIN_CLEAR_M + 1e-6
+    assert (np.abs(along[..., 0] - x) <= 0.85e-3 + clear).all(), np.abs(along[..., 0] - x).max()
+    assert (np.abs(along[..., 0] - x) >= 0.85e-3 - 1e-6).any()  # outside the blade where it reaches its sides
+    assert ((along[..., 1] - y >= 0.05e-3 - clear) & (along[..., 1] - y <= 0.45e-3 + clear)).all(), np.ptp(along[..., 1])
     assert signed_volume(objects[joint]) > 0
     # A blade slanting through the hole (a snap-in leg: 0.35 mm across its length, 0.06 mm
     # through the board): each fillet hugs it where it leaves that face, and the solder
@@ -501,7 +508,7 @@ def main():
     inner = profiles[:, 3 + solder.THT_STEPS, 1] - y  # the bottom fillet's inner edge, on the leg
     assert ((inner >= shift - 0.2e-3 - 1e-5) & (inner <= shift + 0.2e-3 + 1e-5)).all(), (inner.min(), inner.max(), shift)
     shift = 0.35e-3 * reach / (z_top - z_bottom + 2 * reach)  # the leg's, at the part's side
-    inner = profiles[:, 4 + solder.THT_STEPS, 1] - y  # the part-side fillet's inner edge, on the leg too
+    inner = profiles[:, 8 + solder.THT_STEPS, 1] - y  # the part-side fillet's inner edge, on the leg too
     assert ((inner >= shift - 0.2e-3 - 1e-5) & (inner <= shift + 0.2e-3 + 1e-5)).all(), (inner.min(), inner.max(), shift)
     assert z_bottom - profiles[..., 2].min() > 0.05e-3, z_bottom - profiles[..., 2].min()  # a fillet, not a film
     assert signed_volume(objects[joint]) > 0

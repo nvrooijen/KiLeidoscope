@@ -1192,6 +1192,9 @@ class BoardReader:
                                              self._warnings["stackup"])
 
     def _convert_pads(self, raw_pads, digests: list[bytes]) -> set[Key]:
+        """The pads; the layers whose pads changed, and the footprint list when a pad's
+        footprint, number or net changed (each footprint's message lists its pads)."""
+        listed = _pad_list(self._parts["pads"])
         footprint_by_pad = self._parts["footprint_by_pad"]
         cached = self._cache.get("pads", {})
         fresh = [pad for pad, digest in zip(raw_pads, digests) if digest not in cached]
@@ -1205,7 +1208,15 @@ class BoardReader:
                                     for record, fp in zip(records, owner))
         self._warnings["pads"] = [f"Pad {record.id} has no matching footprint in the snapshot"
                                   for record, fp in zip(records, owner) if not fp]
-        return {group for record in added + removed for group in record.groups}
+        dirty = {group for record in added + removed for group in record.groups}
+        if _pad_list(self._parts["pads"]) != listed:  # a renamed net changes no footprint
+            dirty.add(("", "footprints"))
+        return dirty
+
+
+def _pad_list(pads) -> tuple[tuple[str, str, str, str], ...]:
+    """What the footprint list says of each pad (protocol.footprints_message)."""
+    return tuple((pad.id, pad.footprint_id, pad.number, pad.net) for pad in pads)
 
 
 def connect_reader(connections: int = 4, timeout_ms: int = 3000, **options) -> BoardReader:

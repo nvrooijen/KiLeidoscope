@@ -197,6 +197,33 @@ def test_changed_pad_fetches_shapes_for_that_pad_only_and_dirties_its_layer():
     assert [p.footprint_id for p in result.snapshot.pads] == ["f1", "f1"]
 
 
+def test_renamed_net_alone_sends_the_footprint_list_again():
+    """Each footprint's message lists its pads' numbers and nets (wires find a pad's
+    footprint and net there): a pad whose net was renamed, its footprint unchanged, sends
+    the footprint list again; a pad moved without its footprint changing does not."""
+    from test_phase1 import footprint, pad, polygon
+    from kileido_bridge.protocol import FrameDecoder, footprints_message
+    board = CountingBoard()
+    first = pad("p1")
+    board.pads = [first]
+    board.footprints = [footprint(pads=[first])]  # keeps the first pad: the footprint itself never changes
+    board.pad_polygons[("p1", BoardLayer.BL_F_Cu)] = polygon([(0, 0), (1, 0), (1, 1), (0, 1)])
+    reader = BoardReader(board)
+    reader.poll()
+    renamed = pad("p1")
+    renamed.net = NS(name="VBUS")
+    board.pads = [renamed]
+    result = reader.poll(full=True)
+    assert ("", "footprints") in result.dirty
+    (header, _), = FrameDecoder().feed(footprints_message(result.snapshot, 2))
+    assert header["footprints"][0]["pads"] == [["p1", "1", "VBUS"]]
+    moved = pad("p1")
+    moved.net = NS(name="VBUS")
+    moved.position = point(5, 5)
+    board.pads = [moved]
+    assert ("", "footprints") not in reader.poll(full=True).dirty
+
+
 def kicad_pad(x=0, y=0, degrees=0.0, bottom=False, size=(2_000_000, 1_000_000)):
     """A real kipy pad: the outdated-copy checks compare protos."""
     from kipy.board_types import Pad

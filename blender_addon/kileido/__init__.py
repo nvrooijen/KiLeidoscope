@@ -28,7 +28,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 from . import (apply, camera, collisions, columns, cosmetics, cut, dump, edge_plating, findings, findings_draw,
                findings_markers, focus, fold, footprints, high_speed_panel, hole_cut, holes, hotkeys, ims, join,
                kicad_cli, kicad_app, layers, lighting, live, models, packages, parts, phase, pick, poses, protection,
-               render_depth, saved, slots, solder, studio, watcher)
+               render_depth, saved, slots, solder, studio, undo, watcher, wire_libraries, wire_paths, wires)
 from . import arrangement, boardprops
 from .objects import outline_bounds, view3d_spaces
 from . import state
@@ -192,7 +192,7 @@ class KILEIDO_OT_pick(bpy.types.Operator):
     bl_idname = "kileido.pick"
     bl_label = "Select in KiCad"
     bl_description = "Select the track, via, pad's component or component under the mouse in KiCad; a component is " \
-                     "selected in Blender too"
+                     "selected in Blender too, and a wire (its pad in KiCad)"
 
     extend: BoolProperty(name="Extend", default=False)
 
@@ -236,6 +236,7 @@ class KILEIDO_OT_pick(bpy.types.Operator):
             _pick_board(context.scene, slot)
             with using(slot):  # a part is selected in Blender too: the Outliner and view keys find it
                 part = pick.select_part(context, item, hit, self.extend)
+                wires.note_click(item)  # a pad: the Wires column offers it a wire
             if not live.linked():
                 self.report({"INFO"}, f"KiLeidoscope: {part['kls_reference']} selected; this board is not connected "
                                       "to KiCad" if part is not None else
@@ -1083,6 +1084,175 @@ def _draw_collisions(layout):
         button.pair, button.mated = json.dumps([*pair[0], *pair[1]]), False
 
 
+def _draw_wires(layout, scene):
+    """The Wires column: the wires' own switch (Transparent jackets), the
+    clicked pad (`_draw_clicked_pad`) and KiCad fields that give no wire (wires.field_notes);
+    then every wire on the board on a line of its own, and the settings of the one chosen
+    (wires.chosen: clicked in the view, or its line here) in a box (`_draw_wire`)."""
+    layout.label(text="Wires")
+    if board.loaded and wires.has_wires():  # the wires' own: their jackets fade, the conductors show
+        box = layout.box()
+        row = box.row(align=True)
+        row.prop(scene, "kileido_wires_see_through", text="Transparent jackets")
+        amount = row.row(align=True)
+        amount.active = scene.kileido_wires_see_through
+        amount.prop(scene, "kileido_wires_see_through_amount", text="", slider=True)
+    _draw_clicked_pad(layout)
+    for label, why in wires.field_notes() if board.loaded else ():
+        box = layout.box()
+        box.label(text=label, icon="ERROR")
+        _draw_wrapped(box, why, icon="BLANK1", margin=COLUMN_WRAP_MARGIN_PX)
+    rows = wires.listing() if board.loaded else []
+    if not rows:
+        _draw_wrapped(layout.box(), "No wires on this board. KiCad's wire footprints (Connector_Wire, SolderWire) "
+                                    "get one in each pad", margin=COLUMN_WRAP_MARGIN_PX)
+        return
+    current = wires.chosen()
+    chosen_key = (current.footprint_id, current.pad_id) if current is not None else None
+    lines = layout.column(align=True)
+    shown = None
+    for label, item in rows:
+        mine = (item.footprint_id, item.pad_id) == chosen_key
+        alert = wires.fit_note(item) is not None or bool(wires.end_note(item) or wires.look_note(item))
+        line = lines.row(align=True)
+        line.alert = alert
+        button = line.operator(wires.KILEIDO_OT_wire_select.bl_idname, text=label, depress=mine,
+                               icon="ERROR" if alert else "NONE")
+        button.footprint_id, button.pad_id = item.footprint_id, item.pad_id
+        if mine:
+            shown = (label, item)
+    if shown is None:
+        _draw_wrapped(layout.box(), "Click a wire in the view, or its line here, to change it",
+                      margin=COLUMN_WRAP_MARGIN_PX)
+        return
+    _draw_wire(layout, scene, *shown)
+
+
+def _draw_wire(layout, scene, label, item):
+    """One wire's settings, in a box: Gauge, Colour (a picker beside a custom one), Cable (its
+    length when cabled), Direction, Twist with (and Twists per cm while it twists), Length,
+    End, Along (with Bend by hand); then, folded under More, Insulation (an AWG gauge's),
+    Finish, its looks and Save look. A gauge too
+    thick for its hole in red, with why (wires.fit_note); what a KiCad field sets
+    (wires.field_of) as its text, not to be changed here; rows that cannot change now left
+    out. An added wire's header has its X (Remove)."""
+    box = layout.box()
+    field = wires.field_of(item)  # (its name, the settings it fixes, the words it does not take)
+    fixed = field[1] if field is not None else {}
+    head = box.row(align=True)
+    head.label(text=label)
+    if item.added and field is None:  # a wire added to a clicked pad: it can go again
+        button = head.operator(wires.KILEIDO_OT_wire_remove.bl_idname, text="", icon="X", emboss=False)
+        button.footprint_id, button.pad_id = item.footprint_id, item.pad_id
+    elif item.housing_key:  # a plugged housing's wire: the housing comes off, its wires with it
+        button = head.operator(wires.KILEIDO_OT_wire_unplug.bl_idname, text="", icon="X", emboss=False)
+        button.footprint_id = item.footprint_id
+    too_thick = wires.fit_note(item)
+    cabled = wires.cabled(item)
+    fielded = bool(fixed)  # (what KiCad's field fixes, before Length below)
+    length_why = wires.length_fixed(item)
+    if length_why:  # a cable's wire whose Length places nothing now: shown, not to be changed
+        fixed = {**fixed, "length_mm": round(item.length_mm, 1)}
+    gauge_awg = fixed.get("gauge", item.gauge) != "FOOTPRINT"
+    main = [("gauge", "Gauge"), ("colour", "Colour"), ("cable", "Cable"),
+            *((("cable_length_mm", "Cable length (mm)"),) if cabled else ()), ("direction", "Direction"),
+            *wires.pair_rows(item), ("length_mm", "Length (mm)"), ("end", "End"), *wires.along_rows(item)]
+    more = [*((("insulation", "Insulation"),) if gauge_awg and not cabled else ()), ("finish", "Finish"),
+            *wires.look_rows(item)]
+    if cabled:  # the cable's: its gauge, insulation and pairing; its cores end in it (no End), and
+        #         run its first core's way (Direction on that one only)
+        main = [row for row in main if row[0] not in ("gauge", "twist_with", "twists_per_cm", "end")
+                and (row[0] != "direction" or wires.steers(item))]
+    _draw_wire_rows(box.column(align=True), item, main, fixed, too_thick)
+    notes = [(too_thick, "ERROR"), (wires.twist_note(item), "INFO"), (wires.look_note(item), "ERROR"),
+             (wires.end_note(item), "ERROR"), (wires.cable_note(item), "INFO" if cabled else "ERROR"),
+             (f"Length: {length_why}" if length_why else None, "LOCKED")]
+    if field is not None:
+        notes.append((f"Set by KiCad's field \u201c{field[0]}\u201d" if fielded else None, "LOCKED"))
+        notes.append((f"\u201c{field[0]}\u201d: not understood: {', '.join(field[2])}" if field[2] else None,
+                      "ERROR"))
+    for note, icon in notes:
+        if note:
+            _draw_wrapped(box, note, icon=icon, margin=COLUMN_WRAP_MARGIN_PX)
+    if wires.bent(item) is not None:  # Bend by hand: click the wire, Tab, move its path's points
+        row = box.row(align=True)
+        row.label(text="Tab to bend its path", icon="CURVE_BEZCURVE")
+        button = row.operator(wires.KILEIDO_OT_wire_reset_bend.bl_idname, text="", icon="LOOP_BACK")
+        button.footprint_id, button.pad_id = item.footprint_id, item.pad_id
+    folded = box.row(align=True)
+    folded.prop(scene, "kileido_wire_more", text="More", emboss=False,
+                icon="DISCLOSURE_TRI_DOWN" if scene.kileido_wire_more else "DISCLOSURE_TRI_RIGHT")
+    if scene.kileido_wire_more:
+        _draw_wire_rows(box.column(align=True), item, more, fixed, too_thick)
+        button = box.operator(wires.KILEIDO_OT_wire_save_look.bl_idname, icon="FILE_TICK")
+        button.footprint_id, button.pad_id = item.footprint_id, item.pad_id
+
+
+def _draw_wire_rows(column, item, rows, fixed, too_thick):
+    """`rows` ((setting, label)) of a wire's settings, one a line; Twists per cm greyed while
+    the pair does not twist (wires.twisted)."""
+    for name, text in rows:
+        line = column.split(factor=0.4, align=True)
+        line.active = name != "twists_per_cm" or wires.twisted(item)
+        line.alert = name == "gauge" and too_thick is not None
+        line.label(text=text)
+        colour = fixed.get("colour", item.colour)
+        if name in fixed:  # KiCad's field sets it
+            shown = wires.field_text(name, fixed[name])
+            if name == "colour" and colour == "CUSTOM":
+                shown += " " + wires.field_text("custom_colour", fixed["custom_colour"])
+            line.label(text=shown, icon="LOCKED")
+            continue
+        custom = name == "colour" and colour == "CUSTOM"
+        line = line.row(align=True) if custom else line
+        line.prop(item, name, text="")
+        if custom:
+            line.prop(item, "custom_colour", text="")
+
+
+def _draw_clicked_pad(layout):
+    """The Wires column's first box: the pad last clicked on this board, with Add a wire, or
+    why it takes none (wires.offer); before a click, how to add one. A clicked part a wire
+    library's housing plugs onto: Plug in, or the housing plugged on (`_draw_plug`)."""
+    offer = wires.plug_offer() if board.loaded else None
+    if offer is not None:
+        _draw_plug(layout, *offer)
+        return
+    found = wires.clicked() if board.loaded else None
+    box = layout.box()
+    if found is None:
+        _draw_wrapped(box, "Click an empty plated pad (a DNP part's, or one without a part) to add a wire to it",
+                      margin=COLUMN_WRAP_MARGIN_PX)
+        return
+    label, footprint_id, pad_id, why = found
+    box.label(text=f"Clicked: {label}")
+    if why:
+        _draw_wrapped(box, why, margin=COLUMN_WRAP_MARGIN_PX)
+        return
+    button = box.operator(wires.KILEIDO_OT_wire_add.bl_idname, text="Add a wire", icon="ADD")
+    button.footprint_id, button.pad_id = footprint_id, pad_id
+
+
+def _draw_plug(layout, reference, footprint_id, offers, held):
+    """A clicked part's housings (wires.plug_offer): the one plugged on, with its X (Unplug),
+    or each that mates with it, to plug in."""
+    box = layout.box()
+    if held:
+        name = held.partition(wire_libraries.SEPARATOR)[2]
+        row = box.row(align=True)
+        row.label(text=f"{reference}: {name}", icon="PLUGIN")
+        button = row.operator(wires.KILEIDO_OT_wire_unplug.bl_idname, text="", icon="X", emboss=False)
+        button.footprint_id = footprint_id
+        if all(key != held for key, _name, _library in offers):
+            _draw_wrapped(box, f"\u201c{name}\u201d is not installed: no wires", icon="ERROR",
+                          margin=COLUMN_WRAP_MARGIN_PX)
+        return
+    box.label(text=f"Plug onto {reference}:")
+    for key, name, library in offers:
+        button = box.operator(wires.KILEIDO_OT_wire_plug.bl_idname, text=f"{name} \u00b7 {library}", icon="PLUGIN")
+        button.footprint_id, button.key = footprint_id, key
+
+
 def _boards_state():
     """The Boards tab: lit with two boards or more, greyed with one."""
     return "on" if _several_boards() else "unavailable"
@@ -1090,9 +1260,11 @@ def _boards_state():
 
 COLUMNS = {"STUDIO": _draw_studio, "BOARDS": _draw_boards_column, "IMS": _draw_ims, "FLEX": _draw_flex_column,
            "DRC": _draw_findings("DRC"), "LLM": _draw_findings("LLM"),
-           "HIGH_SPEED": _draw_high_speed, "PARTS": _draw_parts}  # columns.TABS keys -> what the column draws
+           "HIGH_SPEED": _draw_high_speed, "PARTS": _draw_parts,
+           "WIRES": _draw_wires}  # columns.TABS keys -> what the column draws
 columns.STATES.update(BOARDS=_boards_state, IMS=_ims_state, FLEX=_flex_state,
                       PARTS=lambda: "on" if board.swapped else "off",
+                      WIRES=lambda: "on" if wires.has_wires() else "off",
                       DRC=lambda: findings.tab_state("DRC"), LLM=lambda: findings.tab_state("LLM"),
                       HIGH_SPEED=_high_speed_state)
 
@@ -2022,7 +2194,8 @@ CLASSES = (KILEIDO_OT_frame_camera, KILEIDO_OT_reset_lights,
            KILEIDO_OT_flex_group, KILEIDO_OT_save_part, KILEIDO_OT_remove_part, KILEIDO_OT_part_choose,
            KILEIDO_MT_part_source, KILEIDO_OT_part_library_add,
            KILEIDO_OT_part_library_remove, KILEIDO_OT_part_default, KILEIDO_MT_part_default, KILEIDO_OT_my_parts_folder,
-           *findings.CLASSES, *high_speed_panel.CLASSES, *columns.CLASSES, *hotkeys.CLASSES, KILEIDO_PT_panel)
+           *findings.CLASSES, *high_speed_panel.CLASSES, *columns.CLASSES, *hotkeys.CLASSES, *wires.CLASSES,
+           KILEIDO_PT_panel)
 _icons = None  # bpy.utils.previews collection with the logo and ICON_FILES
 ICON_FILES = ("logo", "xray", "scissors", "bucket")
 LOGO_SCALE = 6.0  # the logo at the top of the panel, in icon heights
@@ -2172,6 +2345,7 @@ def _properties():
             name="Board", description="Whose layers the list below shows and switches",
             items=_layers_board_items, default=1, update=_layers_board_changed),  # 1: the picked live board
         "kileido_board_rows": CollectionProperty(type=KILEIDO_board_row),
+        "kileido_wires": CollectionProperty(type=wires.KILEIDO_PG_wire),  # each wire's own settings
         "kileido_board_row": IntProperty(
             name="Board", description="The highlighted row of the Boards list: whose layers show below",
             update=_board_row_chosen),
@@ -2244,6 +2418,17 @@ def _properties():
             description="Every library part's case turns see-through, so its insides show (objects with the role "
                         "\"case\"), with or without X-ray mode",
             update=lambda self, context: _see_through_update()),
+        "kileido_wires_see_through": BoolProperty(
+            name="Transparent jackets", default=False,
+            description="Every wire's jacket turns see-through, so its conductor shows (an end item's case too), "
+                        "with or without X-ray mode",
+            update=lambda self, context: _see_through_update()),
+        "kileido_wire_more": BoolProperty(
+            name="More", default=False, description="The chosen wire's other settings: insulation, finish, looks"),
+        "kileido_wires_see_through_amount": FloatProperty(
+            name="Transparency", default=0.85, min=0.0, max=1.0, subtype="FACTOR",
+            description="How far Transparent jackets fades the jackets: 1 leaves nothing of them, lower keeps more"),
+            # (the wires' shader reads it from the scene, focus.WIRE_SEE_THROUGH_AMOUNT: nothing to run)
         "kileido_see_through_amount": FloatProperty(
             name="Transparency", default=0.85, min=0.0, max=1.0, subtype="FACTOR",
             description="How far Transparent cases fades the cases: 1 leaves nothing of them, lower keeps more "
@@ -2560,9 +2745,12 @@ def register():
     poses.install()
     studio.install()
     parts.install()
+    wire_libraries.install()
+    wire_paths.install()
     findings_draw.install()
     findings_markers.install()
     solder.install()
+    undo.install()  # last: its undo handlers go first (the boards take their data back before the others read it)
     bpy.app.handlers.load_post.append(_file_loaded)
     bpy.app.handlers.frame_change_pre.append(phase.on_frame)
     bpy.types.TOPBAR_MT_file_import.append(_menu_import)
@@ -2595,6 +2783,8 @@ def unregister():
             cosmetics.stop_following()
     studio.uninstall()
     parts.uninstall()
+    wire_libraries.uninstall()
+    wire_paths.uninstall()
     phase.stop_pulses()
     render_depth.uninstall()
     collisions.uninstall()
@@ -2605,6 +2795,7 @@ def unregister():
     findings_draw.uninstall()
     findings_markers.uninstall()
     solder.uninstall()
+    undo.uninstall()
     edge_plating.uninstall()
     for name in _scene_properties():
         delattr(bpy.types.Scene, name)

@@ -88,8 +88,8 @@ Parts made in Blender in place of KiCad's 3D models, matched by footprint name. 
 </td>
 <td width="50%" valign="top">
 <p align="center"><img src="assets/WireTemplate_web.png" width="278" alt="The KiLeidoscope wire library template in Blender: two red and black twisted pairs rising from the board, red and black wires bent into arches through strain-relief holes, a black wire bent down past the board's edge, white and black wires stripped and soldered flat onto pads at the front, a two-pin header and a twisted pair running off to the left."></p>
-<b>Wire library (coming soon!)</b><br>
-Wires soldered into the board's pads, with their gauge, insulation, colour and twist set per wire in Blender or from a field on the footprint in KiCad.
+<b>Wire library</b><br>
+Wires soldered into the board's pads, with their gauge, insulation, colour and twist set per wire in Blender or from a field on the footprint in KiCad. See the <a href="docs/wire-library.md">wire library guide</a>.
 </td>
 </tr>
 </table>
