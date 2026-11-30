@@ -68,7 +68,7 @@ def _drain():
         try:
             if isinstance(payload, Exception):
                 raise payload
-            apply.apply_frame(*payload)
+            apply.apply_frame(*payload, from_file=True)  # a dump names no program KiLeidoscope runs
         except Exception as exc:
             board.fail(f"Load failed: {exc}")
             return None

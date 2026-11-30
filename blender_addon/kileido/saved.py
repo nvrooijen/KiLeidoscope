@@ -12,7 +12,7 @@ import json
 
 import bpy
 
-from . import materials, nodes, poses
+from . import kicad_cli, materials, nodes, poses
 from .objects import ROOT, lookup, owned_name
 from .state import SLOTS, board, boards, same_file, using
 
@@ -64,7 +64,7 @@ def _restore(collection, header):
     board.thickness_m = float(header.get("board_thickness_m") or 0.0)
     board.layer_thickness = dict(header.get("layer_thickness_m") or {})
     board.appearance = dict(header.get("appearance") or {})
-    board.export = dict(header.get("export") or {})
+    board.export = kicad_cli.from_file(header.get("export"))  # the saved KiCad's paths, never its programs
     board.warnings = list(header.get("warnings") or ())
     stackup = json.loads(collection.get(STACKUP, "{}"))
     board.layer_names = dict(stackup.get("layer_names") or {})

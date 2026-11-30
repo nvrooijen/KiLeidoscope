@@ -16,7 +16,7 @@ from mathutils import Vector
 from . import (cosmetics, cut, edge_plating, findings, findings_draw, focus, fold, footprints, highlight, holes, ims,
                laminate, layers, lighting, materials, models, nodes, parts, phase, poses, protection, render_depth,
                saved, solder, studio, transform, undo, wires)
-from . import kicad_app
+from . import kicad_app, kicad_cli
 from .client import FrameDecoder
 from .objects import (OUTLINE, VIEW_CLIP_START_M, ensure_groups, hide, lookup, outline_bounds, owned_object,
                       read_attribute, read_coordinates, read_edges, set_modifier, set_node_input, set_visible,
@@ -36,14 +36,19 @@ PLATED_WALL_INSET_M = 5e-6  # a plated drill wall stands this far inside its dri
 
 
 def load_frames(data: bytes) -> float:
-    """Synchronous apply of a complete frame stream (headless tests and tools); ms taken."""
+    """Synchronous apply of a complete frame stream read from a file (headless tests and
+    tools, the terminal render's board); ms taken."""
     started = time.perf_counter()
     for header, arrays in FrameDecoder().feed(data):
-        apply_frame(header, arrays)
+        apply_frame(header, arrays, from_file=True)
     return (time.perf_counter() - started) * 1000
 
 
-def apply_frame(header, arrays):
+def apply_frame(header, arrays, from_file=False):
+    """One frame. `from_file`: read from a file (a .kls dump), not sent by the live link, so
+    the programs its export settings name are left out (kicad_cli.from_file)."""
+    if from_file and "export" in header:
+        header = {**header, "export": kicad_cli.from_file(header["export"])}
     message_type = header["type"]
     if message_type == "snapshot_begin":
         _begin_snapshot()

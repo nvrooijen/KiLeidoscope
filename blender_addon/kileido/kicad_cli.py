@@ -23,6 +23,19 @@ _EMBEDDED = "kicad-embed://"  # a model stored in the board file itself
 _MODEL_PROBLEM = re.compile(r"File not found: (.+)|No model for filename '(.+)'")
 
 
+PROGRAM_KEYS = ("kicad_cli",)  # what in a board's export settings names a program to run
+
+
+def from_file(export):
+    """A board's export settings as read from a file (a .kls dump, a saved .blend), with the
+    programs they name left out: KiLeidoscope only runs a KiCad its live link reports or one
+    it finds itself (`executable`, kicad_app.editor), never one a file points at. A crafted
+    file could otherwise have it start a program of its choosing, on a share or beside it."""
+    if not isinstance(export, dict):
+        return {}
+    return {key: value for key, value in export.items() if key not in PROGRAM_KEYS}
+
+
 def executable(export=None):
     """The kicad-cli of the running KiCad (sent by the bridge), else a local install.
     Searched in that order, each only when the ones before are missing."""
