@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
-from kileido import apply, focus, highlight, kicad_cli, parts, settings  # noqa: E402
+from kileido import apply, cut, focus, highlight, kicad_cli, parts, settings  # noqa: E402
 from kileido.state import board  # noqa: E402
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import footprints_message, snapshot_frames  # noqa: E402
@@ -358,6 +358,37 @@ def main():
     plane = parts.cut_plane()
     check(plane is not None and abs(Vector(plane[1]).length - 1.0) < 1e-6 and len(plane[0]) == 3,  # 32-bit
           f"cut plane on: a point and a unit normal: {plane}")
+    # Cycles ends a ray black past its transparent bounces: the cut raises them, and a part wholly
+    # on the removed side is seen by no ray (its insides would count, layer by layer)
+    check(bpy.context.scene.cycles.transparent_max_bounces >= cut.TRANSPARENT_BOUNCES, "the cut raises Cycles' transparent bounces")
+    sheet = bpy.data.objects[cut.PLANE]
+    start = sheet.location.copy()
+    _, j1 = objects_of("J1")
+    for away, removed in ((-1.0, True), (1.0, False)):  # the whole board on the removed side, then none of it
+        sheet.location = start + Vector(plane[1]) * away
+        bpy.context.view_layer.update()
+        cut.push()
+        shapes = [obj for obj in j1 if obj.type not in cut.NOT_SHAPES]
+        check(all((cut.CUT_RAYS in obj) == removed and obj.visible_camera != removed and obj.visible_shadow != removed
+                  for obj in shapes) and shapes,
+              f"J1 wholly on the removed side: seen by no ray ({removed})")
+    resistor = next(obj for obj in j1 if obj.type not in cut.NOT_SHAPES)
+    resistor.visible_glossy = False  # its own setting comes back as it was
+    for away in (-1.0, 1.0):  # removed, then shown again
+        sheet.location = start + Vector(plane[1]) * away
+        bpy.context.view_layer.update()
+        cut.push()
+    check(not resistor.visible_glossy and resistor.visible_camera, "a part's own ray visibility back after the cut")
+    resistor.visible_glossy = True
+    resistor.keyframe_insert("location")  # keyed to move: where it stands differs per frame, so it keeps its rays
+    sheet.location = start + Vector(plane[1]) * -1.0
+    bpy.context.view_layer.update()
+    cut.push()
+    check(cut.CUT_RAYS not in resistor and resistor.visible_camera, "a part keyed to move is never hidden from rays")
+    resistor.animation_data_clear()
+    sheet.location = start
+    bpy.context.view_layer.update()
+    cut.push()
     bpy.context.scene.kileido_cut = False
     check(parts.cut_plane() is None, "and off again")
 

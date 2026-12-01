@@ -51,8 +51,9 @@ def apply(header):
     active_ids = {record["id"] for record in records}
     _retire_missing(active_ids, {record["id"] for record in records if record.get("bbox_nm") is not None})
     if not board.in_snapshot:  # a snapshot builds them at its end
-        from . import wires  # wires reads frames this module places
+        from . import cut, wires  # wires reads frames this module places
         wires.refresh()
+        cut.follow_parts()  # a part moved onto or off the cut's removed side
 
 
 def _apply_record(record):

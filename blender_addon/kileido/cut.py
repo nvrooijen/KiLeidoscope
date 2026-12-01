@@ -15,6 +15,12 @@ the cut board itself, and a cut light ("KLS cut light") can shine into the cut f
 removed side, along the plane's normal. A section needs the plane upright; tilted, only the
 removed side's transparency applies. The board's geometry is read once per change and
 kept, so moving the plane only redoes the crossing.
+
+Cycles counts every see-through surface a ray passes and ends it black past
+transparent_max_bounces; a part's insides on the removed side are many layers deep (a
+wound capacitor roll over 100). So while the cut is on the cap is raised to
+TRANSPARENT_BOUNCES, and models lying wholly on the removed side are seen by no ray
+(`follow_parts`): nothing of them shows there anyway.
 """
 
 import math
@@ -56,6 +62,16 @@ SHEET_HEIGHT = 0.4  # how far it stands, of the board diagonal (at least ten boa
 WIRES = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5))  # the plane as drawn: its sheet's border and its arrow (`_plane_mesh`)
 CLICK_REACH_PX = 8  # a click this close to one of those lines is a click on the plane
 REBUILD_DELAY_S = 0.05  # live edits arriving together rebuild the face once
+# Cycles' transparent bounces while the cut is on: a ray through a part the plane crosses passes
+# its insides' cut-away layers (measured 2026-12-01: up to ~130 with the board's; an inductor's
+# windings more). Rays needing fewer cost the same; past the cap a ray ends black.
+TRANSPARENT_BOUNCES = 512
+CUT_RAYS = "kls_cut_rays"  # on a model object lying wholly on the removed side: its own ray visibility
+RAYS = ("visible_camera", "visible_diffuse", "visible_glossy", "visible_transmission",
+        "visible_volume_scatter", "visible_shadow")
+NOT_SHAPES = {"EMPTY", "LIGHT", "CAMERA", "SPEAKER", "LIGHT_PROBE"}  # a part's light still lights the board
+OFF = (False, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0))  # a plane state (`plane_state`) with the cut off
+MOVING = ("location", "rotation_", "scale", "delta_", "matrix_", "parent", "constraints")  # data paths that move an object
 
 _pushed = None  # (on, origin, normal) the clip group holds now
 # How the section's copper is lit (`set_look`): Realistic, its linear colour, metallic, roughness.
@@ -405,6 +421,89 @@ def push(scene=None):
     rebuild(scene)
     from . import wires  # wires makes its materials with this module's stages
     wires.follow_cut(scene)  # wires have no section: those wholly on the removed side hidden
+    if on:
+        raise_transparent_bounces(scene)
+    for _slot in each_loaded():
+        follow_parts(state)
+
+
+def raise_transparent_bounces(scene):
+    """Cycles' transparent bounce cap at least TRANSPARENT_BOUNCES (never lowered: the
+    user's own higher setting stays)."""
+    cycles = getattr(scene, "cycles", None)
+    if cycles is not None and cycles.transparent_max_bounces < TRANSPARENT_BOUNCES:
+        cycles.transparent_max_bounces = TRANSPARENT_BOUNCES
+
+
+def follow_parts(state=None):
+    """On the board in use: a footprint whose shown models lie wholly on the plane's removed
+    side is seen by no ray (camera, shadow, reflection), its own ray visibility kept in
+    CUT_RAYS; one the plane crosses, or with the cut off, has its own back. Rays, not
+    set_visible: solder, selection and the model eyes read visibility and stay as they are.
+    A footprint with an animated object (or parent) keeps its rays: where it stands differs
+    per frame."""
+    if board.collection is None:
+        return
+    on, origin, normal = state if state is not None else _state(bpy.context.scene)
+    origin, normal = np.array(origin), np.array(normal)
+    for names in board.model_objects_by_fp.values():
+        objs = [obj for obj in map(bpy.data.objects.get, names) if obj is not None]
+        removed = on and not any(map(_animated, objs))
+        if removed:
+            shapes = [obj for obj in objs if obj.type not in NOT_SHAPES and not obj.hide_render]
+            removed = bool(shapes) and all(_beyond(obj, origin, normal) for obj in shapes)
+        for obj in objs:
+            if obj.type in NOT_SHAPES:
+                continue
+            if removed and CUT_RAYS not in obj:
+                obj[CUT_RAYS] = [int(getattr(obj, ray)) for ray in RAYS]
+                for ray in RAYS:
+                    setattr(obj, ray, False)
+            elif not removed:
+                own_rays(obj)
+
+
+def own_rays(obj):
+    """An object's own ray visibility back, if `follow_parts` took it (also on a copy of one)."""
+    if CUT_RAYS in obj:
+        for ray, own in zip(RAYS, obj[CUT_RAYS]):
+            setattr(obj, ray, bool(own))
+        del obj[CUT_RAYS]
+
+
+def _animated(obj):
+    """The object or a parent moved by keys or drivers (one driving only its own property,
+    a part's clock, say, stays where it is)."""
+    while obj is not None:
+        data = obj.animation_data
+        if data is not None and any(curve.data_path.startswith(MOVING)
+                                    for curve in (*_keyed(data.action), *data.drivers)):
+            return True
+        obj = obj.parent
+    return False
+
+
+
+def _keyed(action):
+    """An action's F-curves: Blender 5 keeps them in layers' strips' channel bags."""
+    if action is None:
+        return ()
+    if hasattr(action, "layers"):
+        return [curve for layer in action.layers for strip in layer.strips
+                for bag in getattr(strip, "channelbags", ()) for curve in bag.fcurves]
+    return tuple(action.fcurves)
+
+
+def _beyond(obj, origin, normal):
+    """Every corner of the object's bounding box (its evaluated geometry's) on the removed side."""
+    corners = np.array([tuple(corner) for corner in obj.bound_box], np.float64)
+    matrix = obj.matrix_basis.copy()  # from its parents' as set now: matrix_world waits for Blender
+    parent = obj  # to evaluate a live move (wires._world)
+    while parent.parent is not None:
+        matrix = parent.parent.matrix_basis @ parent.matrix_parent_inverse @ matrix
+        parent = parent.parent
+    matrix = np.array(matrix)
+    return bool(((corners @ matrix[:3, :3].T + matrix[:3, 3] - origin) @ normal).min() > 0.0)
 
 
 # --- The section face -----------------------------------------------------------------------

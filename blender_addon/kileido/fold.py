@@ -937,13 +937,14 @@ def _place_parts(plan, angles):
                     del obj[key]
             continue
         placing.append((obj, flat_matrix))
-    if plan is None or not placing:
-        return
-    where = np.array([(matrix.translation.x, matrix.translation.y, plan.z_mid) for _, matrix in placing])
-    for (obj, flat_matrix), fold_matrix in zip(placing, foldmath.point_matrices(where, angles, plan)):
-        obj["kls_flat_matrix"] = _matrix_list(flat_matrix)
-        poses.set_in_root(obj, Matrix(fold_matrix.tolist()) @ flat_matrix, to_world)
-        obj["kls_folded_matrix"] = _placed(obj)
+    if plan is not None and placing:
+        where = np.array([(matrix.translation.x, matrix.translation.y, plan.z_mid) for _, matrix in placing])
+        for (obj, flat_matrix), fold_matrix in zip(placing, foldmath.point_matrices(where, angles, plan)):
+            obj["kls_flat_matrix"] = _matrix_list(flat_matrix)
+            poses.set_in_root(obj, Matrix(fold_matrix.tolist()) @ flat_matrix, to_world)
+            obj["kls_folded_matrix"] = _placed(obj)
+    from . import cut
+    cut.follow_parts()  # a part folded onto or off the cut's removed side
 
 
 def unfold_parts():

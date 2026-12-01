@@ -552,6 +552,7 @@ def refresh(rebind=False, settle=True):
         highlight.refresh()
         focus.refresh()  # the parts' materials fade in X-ray
         cut.add_materials()  # and are cut open with the board
+        cut.follow_parts()  # and those wholly on its removed side seen by no ray
     state.log(f"part libraries: {len(board.swapped)} footprints carry a part, {len(changed)} changed")
     return len(changed)
 
@@ -965,6 +966,7 @@ def save_to_my_parts(footprint):
             copy.matrix_parent_inverse = Matrix.Identity(4)
             copy.matrix_basis = unturned @ _local(obj, footprint)
             copy.hide_viewport = copy.hide_render = False
+            cut.own_rays(copy)  # seen by every ray it was made to be seen by, not as the cut has it
             for key in _OWN:
                 copy.pop(key, None)
             for slot in copy.material_slots:
