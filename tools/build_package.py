@@ -57,6 +57,8 @@ def metadata(plugin: dict) -> dict:
             "- Rigid-flex and flex PCBs\n"
             "- KiCad DRC and LLM review visualizer\n"
             "- Dynamic phase analysis for differential pairs\n"
+            "- Rendering directly from KiCad's jobset\n"
+            "- Add custom parts and wires libraries by overriding the default KiCad models\n"
             "- Board outline error identifier\n\n"
             "Above all, the plugin works plug and play, with the user only having to press a single "
             "button to get the KiCad board into Blender.\n\n"
