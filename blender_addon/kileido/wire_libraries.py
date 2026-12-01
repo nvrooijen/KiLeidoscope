@@ -229,8 +229,11 @@ def refresh_all():
 
 
 def install():
-    """At register: other add-ons find this module by MODULE_ALIAS."""
+    """At register: other add-ons find this module by MODULE_ALIAS, and those loaded already
+    offer their libraries now (offers.ask: a render without a window runs no timers)."""
+    from . import offers
     sys.modules[MODULE_ALIAS] = sys.modules[__name__]
+    offers.ask(MODULE_ALIAS)
 
 
 def uninstall():

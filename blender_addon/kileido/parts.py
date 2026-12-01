@@ -145,8 +145,11 @@ def cut_plane(scene=None):
 
 
 def install():
-    """At register: other add-ons find this module by MODULE_ALIAS."""
+    """At register: other add-ons find this module by MODULE_ALIAS, and those loaded already
+    offer their libraries now (offers.ask: a render without a window runs no timers)."""
+    from . import offers
     sys.modules[MODULE_ALIAS] = sys.modules[__name__]
+    offers.ask(MODULE_ALIAS)
 
 
 def uninstall():
@@ -195,9 +198,23 @@ def remove_user_library(path):
     refresh_all()
 
 
+_for_render = [None]  # a library key every footprint takes its part from (studio_setup's --parts), or None
+
+
+def use_for_render(key):
+    """For this Blender only (the terminal render's --parts): every footprint takes its part
+    from library `key` when that library has one, else KiCad's model (KICAD: KiCad's models
+    throughout), whatever the Default and the picks per footprint say. Nothing is saved:
+    the Parts tab and other Blenders keep the user's choices. None ends it."""
+    _for_render[0] = key
+    refresh_all()
+
+
 def default():
     """The Default library's key, or KICAD (the start): where a footprint no choice names
     takes its part from, when that library has one for it."""
+    if _for_render[0] is not None:
+        return _for_render[0]
     found = settings.read().get("part_default", KICAD)
     return found if isinstance(found, str) and found else KICAD
 
@@ -209,7 +226,10 @@ def set_default(key):
 
 
 def choices():
-    """{footprint name: library key or KICAD}: what the user picked per footprint name."""
+    """{footprint name: library key or KICAD}: what the user picked per footprint name
+    (none while a render uses one library throughout, `use_for_render`)."""
+    if _for_render[0] is not None:
+        return {}
     found = settings.read().get("part_choices", {})
     return {name: key for name, key in found.items() if isinstance(name, str) and isinstance(key, str)} \
         if isinstance(found, dict) else {}

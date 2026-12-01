@@ -25,12 +25,30 @@ def imports(path: Path):
             yield node.module.split(".")[0]
 
 
+# Scripts KiCad's own Python runs in a process of its own (board_file starts it): the one
+# place pcbnew is used. Nothing in the bridge imports them.
+KICAD_SCRIPTS = {"pcbnew_extract.py"}
+
+
 def test_only_reader_imports_kipy_and_no_banned_bridge_imports():
     for path in BRIDGE.rglob("*.py"):
         present = set(imports(path))
-        assert not present & (FORBIDDEN_IMPORTS - {"kipy"}), path
+        allowed = {"kipy"} | ({"pcbnew"} if path.name in KICAD_SCRIPTS else set())
+        assert not present & (FORBIDDEN_IMPORTS - allowed), path
         if path.name != "kicad_reader.py":
             assert "kipy" not in present, path
+
+
+def test_kicad_scripts_run_apart():
+    """pcbnew never loads in the bridge's process: no module imports a KiCad script."""
+    names = {Path(name).stem for name in KICAD_SCRIPTS}
+    for path in BRIDGE.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                assert node.module not in names and not ({alias.name for alias in node.names} & names), path
+            elif isinstance(node, ast.Import):
+                assert not {alias.name.split(".")[-1] for alias in node.names} & names, path
 
 
 def test_addon_has_no_bridge_or_kipy_imports():
@@ -105,8 +123,9 @@ def test_the_only_kicad_action_pans_the_view():
 
 # Modules that may write files, and where: the live board copy and the hatch job in
 # folders of their own, kls_folder only inside the project's .kileidoscope folder, the
-# launcher its lock, log and pid files, and the dev CLI the dump the user names.
-WRITERS = {"live_copy.py", "hatch.py", "kls_folder.py", "launcher.py", "cli.py"}
+# launcher its lock, log and pid files, the dev CLI the dump the user names, and
+# pcbnew_extract the board's JSON in the temporary folder board_file gives it.
+WRITERS = {"live_copy.py", "hatch.py", "kls_folder.py", "launcher.py", "cli.py", "pcbnew_extract.py"}
 WRITE_CALLS = {"write_text", "write_bytes", "replace", "rename", "copyfile", "copy", "copy2", "copytree", "move",
                "dump", "unlink", "rmtree", "mkdir", "makedirs"}
 

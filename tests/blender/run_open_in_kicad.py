@@ -37,6 +37,13 @@ def frames(path):
     return b"".join(snapshot_frames(replace(BASE, board_name=path.name), board_path=str(path), export=EXPORT))
 
 
+def as_live(data):
+    """Frames applied as the live link applies them: only it may report where KiCad is (a
+    file's kicad-cli path is left out, kicad_cli.from_file)."""
+    for header, arrays in FrameDecoder().feed(data):
+        apply.apply_frame(header, arrays)
+
+
 class FakeClient:
     """A bridge for a board joining: its snapshot, then quiet."""
 
@@ -94,7 +101,7 @@ def main():
     os.environ["KICAD_API_SOCKET"] = "ipc://the-first-kicad"  # as a Blender started by KiCad may have
     kileido.register()
     try:
-        apply.load_frames(frames(MAIN))  # shown, not live: a saved board, say
+        as_live(frames(MAIN))  # shown live once (its KiCad remembered), then offline: a saved board, say
         assert json.loads((FOLDER / "settings.json").read_text(encoding="utf-8"))["kicad_cli"] == str(CLI)
         assert kicad_app.editor() == EDITOR
 
@@ -151,7 +158,7 @@ def main():
 
         # An arrangement with a board not shown: a row of its own, with Open in KiCad and an X.
         with state.using(2):
-            apply.load_frames(frames(DAUGHTER))
+            as_live(frames(DAUGHTER))
             poses.set_shown(offset=(0.01, 0.0, 0.004), angles=(0.0, 0.0, 0.5))
             placed = state.board.pose
         file = FOLDER / "boards.usda"

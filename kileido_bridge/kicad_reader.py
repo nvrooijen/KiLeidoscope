@@ -31,7 +31,7 @@ from kipy.util.board_layer import CANONICAL_LAYER_NAMES, is_copper_layer
 from . import model
 from .diff import Key, combine, fingerprint, item_bytes, item_digest
 from .flex import LAYER_NAMES as FLEX_LAYER_NAMES
-from .geometry import (arc_step, circle_ring, outline_crossings, outline_warning, polyline_strokes, sample_arc,
+from .geometry import (arc_step, circle_ring, finish_outline, outline_warning, polyline_strokes, sample_arc,
                        sample_bezier, stroke)
 
 # Tracks and vias are polled every cycle (~13 ms); the rest only on the slow
@@ -377,59 +377,11 @@ def _polygon(value) -> model.Polygon:
     return (_ring(value.outline), *(_ring(hole) for hole in value.holes))
 
 
-# KiCad joins Edge.Cuts ends up to 10 um apart: KiCad 10.0.6's DRC accepts a 9.9 um gap and
-# reports invalid_outline at 10.1 um (measured). Boards carry such gaps (CM5 MINIMA: 33 nm).
-CHAIN_TOLERANCE_NM = 10_000
-
-
-def _near(a: model.Point, b: model.Point) -> bool:
-    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 <= CHAIN_TOLERANCE_NM ** 2
-
-
-def _nearest_part(remaining: list[list[model.Point]], end: model.Point) -> tuple[int, bool] | None:
-    """(index, reversed) of the stroke with an end nearest `end`, within the tolerance."""
-    best = None
-    for index, part in enumerate(remaining):
-        for flipped, point in ((False, part[0]), (True, part[-1])):
-            gap = (point[0] - end[0]) ** 2 + (point[1] - end[1]) ** 2
-            if gap <= CHAIN_TOLERANCE_NM ** 2 and (best is None or gap < best[0]):
-                best = (gap, index, flipped)
-    return None if best is None else best[1:]
-
-
-def _stitch_outline(parts: list[tuple[model.Point, ...]], warnings: list[str],
-                    problems: list[model.Point]) -> list[model.Polygon]:
-    """Join Edge.Cuts strokes whose ends meet within KiCad's chaining tolerance; never
-    union or triangulate."""
-    remaining = [list(part) for part in parts if len(part) >= 2]
-    polygons: list[model.Polygon] = []
-    while remaining:
-        chain = remaining.pop()
-        turned = False  # stuck at one end: grow from the other before calling it open
-        while not (len(chain) >= 4 and _near(chain[-1], chain[0])):
-            match = _nearest_part(remaining, chain[-1])
-            if match is None and not turned:
-                chain.reverse()
-                turned = True
-                continue
-            if match is None:
-                warnings.append(outline_warning("open Edge.Cuts chain left out", chain[-1]))
-                problems += [chain[0], chain[-1]]  # both loose ends
-                break
-            index, flipped = match
-            part = remaining.pop(index)
-            chain.extend(list(reversed(part[:-1])) if flipped else part[1:])
-        else:
-            ring = tuple(chain[:-1])
-            if len(ring) >= 3:
-                polygons.append((ring,))
-    return polygons
-
-
 def _outline(shapes, warnings: list[str]) -> model.Outline:
+    """Edge.Cuts shapes as closed polygons and open parts; geometry.finish_outline (shared
+    with board_file, the reader of saved boards) joins and checks them."""
     polygons: list[model.Polygon] = []
     parts: list[tuple[model.Point, ...]] = []
-    problems: list[model.Point] = []
     before = len(warnings)
     for shape in shapes:
         if shape.layer != BoardLayer.BL_Edge_Cuts:
@@ -455,16 +407,7 @@ def _outline(shapes, warnings: list[str]) -> model.Outline:
             parts.append((_point(shape.start), _point(shape.end)))
         else:
             warnings.append(outline_warning(f"unsupported Edge.Cuts shape {type(shape).__name__}"))
-    strokes = [ring + ring[:1] for polygon in polygons for ring in polygon] + [tuple(part) for part in parts]
-    polygons.extend(_stitch_outline(parts, warnings, problems))
-    if not polygons:
-        warnings.append(outline_warning("no closed Edge.Cuts outline"))
-    for warning, where in outline_crossings(polygons):
-        warnings.append(warning)
-        problems.append(where)
-    if len(warnings) == before:
-        return model.Outline(tuple(polygons))
-    return model.Outline(tuple(polygons), tuple(strokes), tuple(problems))
+    return finish_outline(polygons, parts, warnings, before)
 
 
 def _copper_graphic(shape) -> model.CopperGraphic | None:

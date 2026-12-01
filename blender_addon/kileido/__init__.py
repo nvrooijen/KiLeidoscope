@@ -28,7 +28,8 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 from . import (apply, camera, collisions, columns, cosmetics, cut, dump, edge_plating, findings, findings_draw,
                findings_markers, focus, fold, footprints, high_speed_panel, hole_cut, holes, hotkeys, ims, join,
                kicad_cli, kicad_app, layers, lighting, live, models, packages, parts, phase, pick, poses, protection,
-               render_depth, saved, slots, solder, studio, undo, watcher, wire_libraries, wire_paths, wires)
+               render_depth, saved, slots, solder, studio, studio_setup, undo, watcher, wire_libraries, wire_paths,
+               wires)
 from . import arrangement, boardprops
 from .objects import outline_bounds, view3d_spaces
 from . import state
@@ -483,31 +484,184 @@ class KILEIDO_OT_my_parts_folder(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _has_board(cls):
+    """Polled on every redraw: a cheap look for a board, not studio.has_board's bounds."""
+    if board.collection is None and not any(c.get("kls_view_only") is not None for c in bpy.data.collections):
+        cls.poll_message_set("No board loaded")
+        return False
+    return True
+
+
+def _view(context):
+    space = context.space_data
+    return space.region_3d if space is not None and space.type == "VIEW_3D" else None
+
+
 class KILEIDO_OT_frame_camera(bpy.types.Operator):
     bl_idname = "kileido.frame_camera"
     bl_label = "Frame camera"
-    bl_description = ("Put the KiLeidoscope camera where it sees every board, parts included, from this view's "
-                      "direction, make it the scene camera (F12 renders it) and look through it. It stays where "
-                      "it is put until pressed again")
+    bl_description = ("Put the camera picked in the Cameras list (none yet: the KiLeidoscope camera) where it "
+                      "sees every board, parts included, from this view's direction, make it the scene camera "
+                      "(F12 renders it) and look through it. It stays where it is put until pressed again")
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
-        # Polled on every redraw: a cheap look for a board, not studio.has_board's bounds.
-        if board.collection is None and not any(c.get("kls_view_only") is not None for c in bpy.data.collections):
-            cls.poll_message_set("No board loaded")
-            return False
-        return True
+        return _has_board(cls)
 
     def execute(self, context):
-        space = context.space_data
-        view = space.region_3d if space is not None and space.type == "VIEW_3D" else None
-        placed = camera.frame(rotation=camera.view_rotation(view))
+        view = _view(context)
+        chosen = context.scene.camera
+        chosen = chosen if chosen is not None and chosen.type == "CAMERA" else None
+        placed = camera.frame(rotation=camera.view_rotation(view), camera=chosen)
         if placed is None:
             return {"CANCELLED"}
         if view is not None:
             view.view_perspective = "CAMERA"
         self.report({"INFO"}, f"KiLeidoscope: {placed.name} frames the board")
+        return {"FINISHED"}
+
+
+class KILEIDO_OT_camera_add(bpy.types.Operator):
+    bl_idname = "kileido.camera_add"
+    bl_label = "Add camera"
+    bl_description = ("Add a camera that sees every board from this view's direction, make it the scene "
+                      "camera and look through it. It stays where it is put")
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _has_board(cls)
+
+    def execute(self, context):
+        view = _view(context)
+        rotation = camera.view_rotation(view)  # before the new camera becomes the scene camera
+        added = studio_setup.new_camera(context.scene)
+        if camera.frame(rotation=rotation, camera=added) is None:
+            studio_setup.remove_camera(context.scene, added)
+            return {"CANCELLED"}
+        if view is not None:
+            view.view_perspective = "CAMERA"
+        return {"FINISHED"}
+
+
+class KILEIDO_OT_camera_remove(bpy.types.Operator):
+    bl_idname = "kileido.camera_remove"
+    bl_label = "Remove camera"
+    bl_description = "Delete the camera picked in the Cameras list"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        chosen = context.scene.camera
+        if chosen is None or chosen.type != "CAMERA":
+            cls.poll_message_set("No camera picked")
+            return False
+        return True
+
+    def execute(self, context):
+        studio_setup.remove_camera(context.scene, context.scene.camera)
+        return {"FINISHED"}
+
+
+class KILEIDO_UL_cameras(bpy.types.UIList):
+    """The Studio column's Cameras list: the scene's cameras by name, the scene camera picked.
+    The camera icon beside each skips it in renders (the terminal render included)."""
+    bl_idname = "KILEIDO_UL_cameras"
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        row.prop(item, "name", text="", emboss=False, icon="OUTLINER_OB_CAMERA")
+        row.prop(item, "hide_render", text="", emboss=False)
+
+    def filter_items(self, context, data, propname):
+        objects = getattr(data, propname)
+        helper = bpy.types.UI_UL_list
+        if self.filter_name:
+            named = helper.filter_items_by_name(self.filter_name, self.bitflag_filter_item, objects, "name",
+                                                reverse=self.use_filter_invert)
+        else:
+            named = [self.bitflag_filter_item] * len(objects)
+        flags = [flag if obj.type == "CAMERA" else 0 for flag, obj in zip(named, objects)]
+        return flags, helper.sort_items_by_name(objects, "name")
+
+
+def _camera_index(scene):
+    """The Cameras list's row: the scene camera's place among the scene's objects."""
+    chosen = scene.camera
+    return scene.objects.find(chosen.name) if chosen is not None else -1
+
+
+def _pick_camera(scene, index):
+    """A click on a row of the Cameras list: that camera is the scene camera (F12 renders it)."""
+    if 0 <= index < len(scene.objects) and scene.objects[index].type == "CAMERA":
+        scene.camera = scene.objects[index]
+
+
+class KILEIDO_OT_studio_save(bpy.types.Operator):
+    bl_idname = "kileido.studio_save"
+    bl_label = "Save with board"
+    bl_description = (f"Save the cameras, light, background, solder paste and render size beside the board, in its KiCad "
+                      f"project folder ({studio_setup.FILE_NAME}). The board loads them when it opens, so a "
+                      f"KiCad template made from the project brings them along")
+
+    @classmethod
+    def poll(cls, context):
+        if studio_setup.board_file() is None:
+            cls.poll_message_set("The board has no saved KiCad file to keep them beside")
+            return False
+        return True
+
+    def execute(self, context):
+        try:
+            path, count = studio_setup.save_with_board(context.scene)
+        except (OSError, ValueError) as exc:  # ValueError: a setup that would not load again (studio_setup.write)
+            self.report({"ERROR"}, f"KiLeidoscope: could not save the studio setup: {exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"KiLeidoscope: {count} camera{'s' if count != 1 else ''} saved to {path}")
+        return {"FINISHED"}
+
+
+class KILEIDO_OT_studio_export(bpy.types.Operator, ExportHelper):
+    bl_idname = "kileido.studio_export"
+    bl_label = "Export studio setup"
+    bl_description = "Save the cameras, light, background, solder paste and render size to a file, to import on any board"
+
+    filename_ext = ".json"
+    filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
+
+    def invoke(self, context, event):
+        self.filepath = str(studio_setup.board_file() or studio_setup.FILE_NAME)
+        return super().invoke(context, event)
+
+    def execute(self, context):
+        try:
+            count = studio_setup.write(self.filepath, context.scene)
+        except (OSError, ValueError) as exc:  # ValueError: a setup that would not load again (studio_setup.write)
+            self.report({"ERROR"}, f"KiLeidoscope: could not save the studio setup: {exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"KiLeidoscope: {count} camera{'s' if count != 1 else ''} saved to "
+                              f"{Path(self.filepath).name}")
+        return {"FINISHED"}
+
+
+class KILEIDO_OT_studio_import(bpy.types.Operator, ImportHelper):
+    bl_idname = "kileido.studio_import"
+    bl_label = "Import studio setup"
+    bl_description = ("Load cameras, light, background, solder paste and render size from a studio setup file, placed over "
+                      "the board. A camera with the same name is moved; the others stay")
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".json"
+    filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
+
+    def execute(self, context):
+        try:
+            placed = studio_setup.apply(studio_setup.read(self.filepath), context.scene)
+        except (OSError, ValueError) as exc:
+            self.report({"ERROR"}, f"KiLeidoscope: cannot read {Path(self.filepath).name}: {exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"KiLeidoscope: {len(placed)} camera{'s' if len(placed) != 1 else ''} loaded")
         return {"FINISHED"}
 
 
@@ -873,12 +1027,26 @@ def _draw_studio(layout, scene):
         if mode == "GRADIENT":
             colors.prop(scene, "kileido_background_top", text="Top")
     box.separator()
+    box.label(text="Cameras")
+    # The list takes the column's whole width (a narrow column would cut the names to a letter
+    # with Blender's usual add and remove buttons beside it): they sit under it instead.
+    box.template_list(KILEIDO_UL_cameras.bl_idname, "", scene, "objects", scene, "kileido_camera_index", rows=3)
+    row = box.row(align=True)
+    row.operator(KILEIDO_OT_camera_add.bl_idname, text="Add", icon="ADD")
+    row.operator(KILEIDO_OT_camera_remove.bl_idname, text="", icon="REMOVE")
     box.operator(KILEIDO_OT_frame_camera.bl_idname, icon="CAMERA_DATA")
     row = box.row(align=True)
     row.prop(scene, "kileido_show_rig", text="Show camera and lights", toggle=True, icon="LIGHT_AREA")
     reset = row.row(align=True)
     reset.enabled = bool(lighting.user_placed_lights())
     reset.operator(KILEIDO_OT_reset_lights.bl_idname, text="", icon="FILE_REFRESH")
+    box.separator()
+    if studio_setup.problem[0]:  # the setup beside the board did not load: say why, not only in the console
+        _draw_wrapped(box, f"Not loaded: {studio_setup.problem[0]}", icon="ERROR")
+    box.operator(KILEIDO_OT_studio_save.bl_idname, icon="FILE_TICK")
+    row = box.row(align=True)
+    row.operator(KILEIDO_OT_studio_import.bl_idname, text="Import…", icon="IMPORT")
+    row.operator(KILEIDO_OT_studio_export.bl_idname, text="Export…", icon="EXPORT")
 
 
 _draw_failures = {}  # library name -> its draw's last error, logged once
@@ -2181,7 +2349,8 @@ def _swatch(kind, color):
     return preview.icon_id
 
 
-CLASSES = (KILEIDO_OT_frame_camera, KILEIDO_OT_reset_lights,
+CLASSES = (KILEIDO_OT_frame_camera, KILEIDO_OT_camera_add, KILEIDO_OT_camera_remove, KILEIDO_UL_cameras,
+           KILEIDO_OT_studio_save, KILEIDO_OT_studio_export, KILEIDO_OT_studio_import, KILEIDO_OT_reset_lights,
            KILEIDO_OT_load_dump, KILEIDO_OT_export_board, KILEIDO_OT_import_board, KILEIDO_OT_view_only_board,
            KILEIDO_OT_view_only_row, KILEIDO_OT_all_boards_row, KILEIDO_OT_select_board, KILEIDO_board_row,
            KILEIDO_UL_boards, KILEIDO_OT_open_in_kicad, KILEIDO_OT_forget_waiting,
@@ -2391,6 +2560,9 @@ def _properties():
         "kileido_background_top": FloatVectorProperty(
             name="Background top", subtype="COLOR", size=3, min=0.0, max=1.0, default=lighting.BACKGROUND_TOP,
             description="A gradient's colour at the top of the frame", update=lighting.apply_background),
+        "kileido_camera_index": IntProperty(
+            name="Camera", get=_camera_index, set=_pick_camera,
+            description="The scene camera: F12 renders it and Frame camera places it"),
         "kileido_show_rig": BoolProperty(
             name="Show camera and lights", default=False,
             description="Draw the softboxes and the camera in the 3D views, to select and move them (G). A light "
@@ -2744,6 +2916,7 @@ def register():
     fold.install()
     poses.install()
     studio.install()
+    studio.add_settled_listener(studio_setup.load_with_boards)  # a setup kept beside a board loads with it
     parts.install()
     wire_libraries.install()
     wire_paths.install()

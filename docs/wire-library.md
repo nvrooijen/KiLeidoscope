@@ -307,8 +307,10 @@ A Blender add-on can offer a wire library through one module, found by its alias
 ```python
 import sys
 
+HOOK = "kileidoscope_wires"  # KiLeidoscope calls offer() itself when it starts
+
 def offer():
-    wires = sys.modules.get("kileidoscope_wires")  # None: KiLeidoscope isn't running
+    wires = sys.modules.get(HOOK)  # None: KiLeidoscope isn't running
     if wires is not None and wires.API_VERSION >= 6:  # 6: a cable's board wires run through it as its cores
         wires.add_library("My cables", "/path/to/my_cables.blend")
 ```
@@ -329,7 +331,7 @@ Check for the version your library's index needs. What each version added: 1 loo
 | `MOUTH` | `"kls_wire_mouth"`: on a housing's Empty, where its cable starts | 7 |
 | `API_VERSION` | 9 in this version. Counts additions: a caller needing a later one checks for its version | 1 |
 
-These calls and constants, and the index's keys, are kept stable across KiLeidoscope versions. Versions only add: what is listed here stays. The one exception is 6, which changed what a cable model holds: before it, a model drew its own cores (its `kls_wire_core` objects) and the board wires ended at its attach points; since then the board wires are its cores, so a model has none of its own. Nothing else in the add-on is meant for other add-ons. An add-on that registers before KiLeidoscope finds `None`: it calls `offer` again later (a timer, checking `has_library` first, or when it is first used).
+These calls and constants, and the index's keys, are kept stable across KiLeidoscope versions. Versions only add: what is listed here stays. The one exception is 6, which changed what a cable model holds: before it, a model drew its own cores (its `kls_wire_core` objects) and the board wires ended at its attach points; since then the board wires are its cores, so a model has none of its own. Nothing else in the add-on is meant for other add-ons. An add-on that registers before KiLeidoscope finds `None`. With `HOOK` set at the top of the module that has `offer()`, as above, KiLeidoscope calls that `offer()` itself when it starts; a render without a window ([studio guide](studio.md#rendering-every-camera-from-a-terminal)) needs this, as Blender runs no timers there. Call `offer` again later too (a timer, checking `has_library` first), for a KiLeidoscope that starts again.
 
 Wire libraries are separate from [part libraries](part-libraries.md): a look or item is picked in the Wires tab, per wire or per footprint, and never takes the place of a footprint's model. A housing plugs onto a footprint and leaves its model as it is.
 
