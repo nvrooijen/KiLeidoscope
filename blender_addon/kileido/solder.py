@@ -95,6 +95,7 @@ SETTLE_S = 0.4  # after a change, before the solder is built again
 NAME = "KLS {layer} solder reflowed"
 THT_NAME = "KLS THT solder reflowed"
 THT_ANGLES = 48  # profiles around a through-hole joint
+THT_JOINED_ANGLES = 288  # and around one that takes in other holes: its films reach far over their pads
 THT_STEPS = 10  # points along each of its fillets
 SOLDER_SIDE_CLIMB = 0.9  # up the pin, as a share of the annular ring's width: a concave fillet
 PART_SIDE_CLIMB = 0.35  # through the barrel to the part's side: a thinner one
@@ -1332,7 +1333,8 @@ def _build_through_hole(obj, parts, named):
     """Each plated hole with a part's pin in it, from the board: solder filling the barrel
     between pin and wall, a concave fillet up the pin on the solder side and a thinner one on
     the part's side (wave or hand soldering wicks it through). Into `obj`, in board
-    coordinates. A hole without a pin (no part, no model, a mounting hole) stays open. As
+    coordinates. A hole without a pin (no part, no model, a mounting hole) stays open,
+    unless it runs into one with a pin, whose joint fills it too (`_join_slots`). As
     for the apertures (`_build`), an edit builds only the holes it changed or reached.
     `named`: the board's objects by name."""
     started = time.perf_counter()
@@ -1348,6 +1350,7 @@ def _build_through_hole(obj, parts, named):
     if last is not None and last["settings"] != (z_top, z_bottom):
         last = None
     entries = {}
+    slots = {}  # pad id -> (its drill, centre, pad rings, own parts), every plated hole (`_join_slots`)
     revisited = 0
     owned = {}  # footprint -> its model parts, every face (`_own_parts`)
     for drill in named.values():
@@ -1360,6 +1363,7 @@ def _build_through_hole(obj, parts, named):
         rings = (top.get(pad_id), bottom.get(pad_id))
         # a numbered pad's footprint: its model has a pin in the hole (an older bridge: not known)
         owner = drill.get("kls_fp_id") if drill.get("kls_pad_number") else None
+        slots[pad_id] = (drill, centre, rings, (lambda owner=owner: _own_parts(owner, named, owned)) if owner else None)
         shape = (centre.tobytes(), size, bool(drill.get("kls_drill_oval", False)), round(drill.rotation_euler.z, 9),
                  owner, *(b"" if ring is None else ring.tobytes() for ring in rings))
         half = 0.5 * max(size)
@@ -1370,11 +1374,20 @@ def _build_through_hole(obj, parts, named):
             entries[pad_id] = entry
             continue
         revisited += 1
-        joint = _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs,
-                      (lambda owner=owner: _own_parts(owner, named, owned)) if owner else None)
+        joint = _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, slots[pad_id][3])
         entries[pad_id] = {"shape": shape, "low": low, "high": high, "kept": joint,
                            "vertices": None if joint is None else joint[0],
                            "in_pin": None if joint is None else joint[3]}
+    joins = _join_slots(entries, slots)
+    for pad_id, entry in list(entries.items()):
+        joined = joins.get(pad_id, ())
+        if entry["kept"] is None or entry.get("joined", ()) == joined:
+            continue  # no joint, or as built last time
+        drill, centre, rings, own = slots[pad_id]
+        joint = _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own,
+                      [slots[other][:3] for other in joined])
+        entries[pad_id] = {**entries[pad_id], "kept": joint, "vertices": None if joint is None else joint[0],
+                           "in_pin": None if joint is None else joint[3], "joined": joined}
     layout = _place(obj.data, last, entries)
     _s().sides[THT] = {"settings": (z_top, z_bottom), "entries": entries, "generation": _s().generation, **layout}
     _use_solder_material(obj)
@@ -1383,14 +1396,105 @@ def _build_through_hole(obj, parts, named):
           rewritten=layout["rewritten"])
 
 
-def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None):
+def _join_slots(entries, slots):
+    """Plated holes with no pin of their own that run into one with a pin (a connector's
+    L-shaped shell slot: two overlapping slots, the leg's blade in one, a stub in the other):
+    {pinned hole's pad id: the pinless ones it takes in}. Its joint fills them too, one
+    solder body over all their pads (`_hole`'s `joined`); each pinless hole joins the first
+    pinned one it meets. `slots`: pad id -> (drill, centre, pad rings, own parts)."""
+    pinned = [pad_id for pad_id, entry in entries.items() if entry["kept"] is not None]
+    if not pinned:
+        return {}
+    cores = {pad_id: _core(slot[0]) for pad_id, slot in slots.items()}
+    joins = {}
+    for pad_id, entry in entries.items():
+        if entry["kept"] is not None:
+            continue
+        start, end, radius = cores[pad_id]
+        host = next((other for other in pinned
+                     if _segment_gap(start, end, *cores[other][:2]) < radius + cores[other][2] - NUDGE_M), None)
+        if host is not None:
+            joins.setdefault(host, []).append(pad_id)
+    return {host: tuple(sorted(joined)) for host, joined in joins.items()}
+
+
+def _union_reach(centre, rings, unit):
+    """How far from `centre` along each direction `unit` the union of `rings` (overlapping
+    pads) reaches: where the ray first leaves them all (inf: it starts outside them)."""
+    if len(rings) <= 1:
+        return _radial(centre, rings[0] if rings else None, unit)
+    found = []
+    for ring in rings:
+        a = ring - centre
+        side = np.roll(ring, -1, axis=0) - ring
+        cross = unit[:, 0:1] * side[None, :, 1] - unit[:, 1:2] * side[None, :, 0]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t = (a[None, :, 0] * side[None, :, 1] - a[None, :, 1] * side[None, :, 0]) / cross
+            s = (a[None, :, 0] * unit[:, 1:2] - a[None, :, 1] * unit[:, 0:1]) / cross
+        found.append(np.where((np.abs(cross) > 1e-30) & (t > 0) & (s >= 0) & (s <= 1), t, np.inf))
+    found = np.sort(np.concatenate(found, axis=1), axis=1)
+    reach = np.full(len(unit), np.inf)
+    open_ = np.ones(len(unit), bool)
+    for t in found.T:  # each ray's crossings in turn, until it is out of every pad
+        live = open_ & np.isfinite(t)
+        if not live.any():
+            break
+        probe = centre + np.where(live, t + NUDGE_M, 0.0)[:, None] * unit
+        out = live & ~np.any([_in_ring(probe, ring) for ring in rings], axis=0)
+        reach[out] = t[out]
+        open_ &= ~out
+    return reach
+
+
+def _in_ring(points, ring):
+    """Per point, inside the closed `ring` (even-odd)."""
+    x, y = points[:, 0:1], points[:, 1:2]
+    x0, y0 = ring[None, :, 0], ring[None, :, 1]
+    following = np.roll(ring, -1, axis=0)
+    x1, y1 = following[None, :, 0], following[None, :, 1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        crosses = ((y0 > y) != (y1 > y)) & (x < (x1 - x0) * (y - y0) / (y1 - y0) + x0)
+    return crosses.sum(axis=1) % 2 == 1
+
+
+def _core(drill):
+    """A drill's hole: its centre line (two ends) and radius, in the board root's xy."""
+    width, height = drill["kls_drill_size"]
+    half = 0.5 * abs(width - height) if drill.get("kls_drill_oval", False) else 0.0
+    angle = drill.rotation_euler.z
+    along = np.array((np.cos(angle), np.sin(angle)) if width >= height else (-np.sin(angle), np.cos(angle)))
+    centre = np.array(drill.location[:2], dtype=np.float64)
+    return centre - half * along, centre + half * along, 0.5 * min(width, height)
+
+
+def _segment_gap(a, b, c, d):
+    """The shortest distance between the segments a-b and c-d."""
+    def side(o, p, q):
+        return (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+
+    def to_segment(p, s, e):
+        span = e - s
+        length = float(span @ span)
+        t = 0.0 if length <= 0 else min(max(float((p - s) @ span) / length, 0.0), 1.0)
+        return float(np.linalg.norm(p - (s + t * span)))
+
+    if side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0:
+        return 0.0  # they cross
+    return min(to_segment(a, c, d), to_segment(b, c, d), to_segment(c, a, b), to_segment(d, a, b))
+
+
+def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None, joined=()):
     """One plated hole's joint (vertices, triangles, smooth flags), or None without a pin.
     `own`: for a numbered pad, what gives its own model parts, every face (`_own_parts`),
-    looked at where no metal is found."""
-    angles = np.linspace(0.0, 2 * np.pi, THT_ANGLES, endpoint=False)
+    looked at where no metal is found. `joined`: pinless holes running into this one, each
+    (drill, centre, pad rings) (`_join_slots`): the joint fills them too, its barrel's wall
+    round all the drills and its films over all the pads, one solder body."""
+    angles = np.linspace(0.0, 2 * np.pi, THT_JOINED_ANGLES if joined else THT_ANGLES, endpoint=False)
     unit = np.column_stack((np.cos(angles), np.sin(angles)))
     outline = _drill_outline(centre, *drill["kls_drill_size"], drill.rotation_euler.z,
                              drill.get("kls_drill_oval", False))
+    outlines =[outline, *(_drill_outline(at, *other["kls_drill_size"], other.rotation_euler.z,
+                                          other.get("kls_drill_oval", False)) for other, at, _ in joined)]
     half = 0.5 * max(drill["kls_drill_size"])
     # The pin at mid-board, else just inside either face (a pin ending inside the board)
     for mid in (0.5 * (z_top + z_bottom), z_top - FACE_PROBE_M, z_bottom + FACE_PROBE_M):
@@ -1416,6 +1520,9 @@ def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None):
         else:
             centres[face], walls[face], radii[face] = found[1:4]
             reach[face] = found[end] - FACE_PROBE_M  # the pin past the face
+        if joined:  # the barrel's wall round the pinless holes it takes in too
+            union = _union_reach(centres[face], outlines, unit) - WALL_GAP_M
+            walls[face] = np.where(np.isfinite(union), np.maximum(union, walls[face]), walls[face])
         # the fillets' tips a little inside the pin: on its face, the two flickered; the wall
         # along the pin between them a little outside it, so a cut shows the pin's own
         # section, not the solder's wall facing it
@@ -1428,7 +1535,9 @@ def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None):
     # Its end, a hair inside the pin, per face; None where the pin leaves the hole there.
     ends = {"top": z_top + reach["top"] - PIN_INSET_M if reach["top"] < 0 else None,
             "bottom": z_bottom - reach["bottom"] + PIN_INSET_M if reach["bottom"] < 0 else None}
-    pads = {"top": _radial(centres["top"], rings[0], unit), "bottom": _radial(centres["bottom"], rings[1], unit)}
+    pads = {face: _union_reach(centres[face], [ring for ring in (rings[side], *(other[2][side] for other in joined))
+                                               if ring is not None and len(ring) >= 3], unit)
+            for side, face in enumerate(("top", "bottom"))}
     climbs, fillets = {}, {}
     steps = np.arange(THT_STEPS + 1) / THT_STEPS
     for face, edge in pads.items():
