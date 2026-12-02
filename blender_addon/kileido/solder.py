@@ -1423,6 +1423,11 @@ def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None):
         clears[face] = np.clip(radii[face] + PIN_CLEAR_M, np.minimum(1e-6, most), most)
         surfaces[face] = np.clip(radii[face], np.minimum(1e-6, most), most)  # where each fillet ends
         radii[face] = np.clip(radii[face] - PIN_INSET_M, np.minimum(1e-6, most), most)
+    # A pin that ends inside the hole (a part made for a thinner board): the solder fills the
+    # barrel past its end and lies flush across that face, no pin-shaped pocket up to it.
+    # Its end, a hair inside the pin, per face; None where the pin leaves the hole there.
+    ends = {"top": z_top + reach["top"] - PIN_INSET_M if reach["top"] < 0 else None,
+            "bottom": z_bottom - reach["bottom"] + PIN_INSET_M if reach["bottom"] < 0 else None}
     pads = {"top": _radial(centres["top"], rings[0], unit), "bottom": _radial(centres["bottom"], rings[1], unit)}
     climbs, fillets = {}, {}
     steps = np.arange(THT_STEPS + 1) / THT_STEPS
@@ -1434,12 +1439,16 @@ def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None):
         # round; a square pad's corners past it are only wetted (a thin film), as on a
         # real joint. Per direction, its edge (k = 0) in to the pin (k = 1)
         width = max(float(np.min(edge - radii[face])), MIN_FILLET_M)
+        if ends[face] is not None:  # no pin through this face: the film runs on in to the middle
+            fillets[face] = edge[:, None] * (1.0 - steps)[None, :]
+            climbs[face] = WET_FILM_M
+            continue
         fillets[face] = np.minimum(_grown(unit, radii[face], (1.0 - steps) * width), edge[:, None])
         # its last point on the pin's surface, not in it: a cut shows no fillet crossing the pin
         fillets[face][:, -1] = np.minimum(surfaces[face], fillets[face][:, -2])
         share = PART_SIDE_CLIMB if face == side else SOLDER_SIDE_CLIMB
         climbs[face] = max(WET_FILM_M, min(share * width, 0.8 * reach[face], MAX_THT_CLIMB_M))
-    return _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs, clears)
+    return _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs, clears, ends)
 
 
 def _own_parts(footprint_id, named, owned):
@@ -1683,7 +1692,7 @@ def _pin_from(tree, inverse, origin, outline, unit, inside=False):
     return hits, origin[:2], wall, radius, ends[0], ends[1]
 
 
-def _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs, clears=None):
+def _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs, clears=None, ends=None):
     """A through-hole joint as one closed solid: per direction a profile (distance, height)
     up the barrel's wall, out over the solder-side pad, a thin film in to where the fillet
     starts, the fillet up to the pin (`fillets`: per direction its distances, edge to pin),
@@ -1691,8 +1700,12 @@ def _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs, 
     around the hole. Each face's distances are from its own centre (`centres`: where the pin
     leaves that face), as are its `walls` (the drill's), `radii` (the pin's, where the
     fillets end) and pads. `clears`: how far out the wall along the pin runs between the
-    fillets' tips (just outside the pin, so a cut shows the pin's section), else `radii`."""
+    fillets' tips (just outside the pin, so a cut shows the pin's section), else `radii`.
+    `ends`: per face, the height of a pin's end inside the hole, or None where it leaves the
+    hole: there the film runs in to the middle (`fillets` in to 0), up the middle to the
+    pin's end and out under it to the pin's side."""
     clears = clears if clears is not None else radii
+    ends = ends or {}
     steps = np.arange(THT_STEPS + 1) / THT_STEPS
     count = len(unit)
     columns = [("top", walls["top"], z_top), ("bottom", walls["bottom"], z_bottom),
@@ -1703,10 +1716,18 @@ def _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs, 
     # The fillets end on the pin's surface; flat at each tip, in to just inside the pin (the
     # solder's edge inside it: on its face, the two flickered), out to just outside it, and
     # along it tip to tip
-    columns.append(("bottom", radii["bottom"], z_bottom - climbs["bottom"]))
-    columns.append(("bottom", clears["bottom"], z_bottom - climbs["bottom"]))
-    columns.append(("top", clears["top"], z_top + climbs["top"]))
-    columns.append(("top", radii["top"], z_top + climbs["top"]))
+    if ends.get("bottom") is None:
+        columns.append(("bottom", radii["bottom"], z_bottom - climbs["bottom"]))
+        columns.append(("bottom", clears["bottom"], z_bottom - climbs["bottom"]))
+    else:  # up the middle to the pin's end, out under it
+        columns.append(("bottom", 0.0, ends["bottom"]))
+        columns.append(("bottom", clears["bottom"], ends["bottom"]))
+    if ends.get("top") is None:
+        columns.append(("top", clears["top"], z_top + climbs["top"]))
+        columns.append(("top", radii["top"], z_top + climbs["top"]))
+    else:  # in over the pin's end, down the middle to the film
+        columns.append(("top", clears["top"], ends["top"]))
+        columns.append(("top", 0.0, ends["top"]))
     for index, k in enumerate(steps):  # the top fillet: from the pin out to its edge
         columns.append(("top", fillets["top"][:, THT_STEPS - index],
                         z_top + WET_FILM_M + (climbs["top"] - WET_FILM_M) * (1 - k) ** 2))
@@ -1724,9 +1745,13 @@ def _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs, 
     d = ((j + 1) % directions) * points + k
     triangles = np.concatenate((np.stack((a, b, c), axis=-1).reshape(-1, 3), np.stack((a, c, d), axis=-1).reshape(-1, 3)))
     segment = np.concatenate((k.ravel(), k.ravel()))
-    # smooth: the fillets and the films on the pads' corners (flat, their quads facet)
+    # smooth: the fillets and the films on the pads' corners (flat, their quads facet); on a
+    # face with no pin through it, not the film's last ring, closed in the middle (its
+    # coincident points' normals turn it dark)
     fillet = (((segment >= 2) & (segment < 3 + THT_STEPS)) |
               ((segment >= 8 + THT_STEPS) & (segment < 9 + 2 * THT_STEPS)))
+    fillet &= ~((segment == 2 + THT_STEPS) & (ends.get("bottom") is not None))
+    fillet &= ~((segment == 8 + THT_STEPS) & (ends.get("top") is not None))
     # the faces at and along the pin between the fillets' ends: in a cut they would cross the
     # pin's own section (see-through there: IN_PIN)
     in_pin = (segment >= 3 + THT_STEPS) & (segment <= 7 + THT_STEPS)
