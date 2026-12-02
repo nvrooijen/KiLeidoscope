@@ -2923,6 +2923,7 @@ def register():
     findings_draw.install()
     findings_markers.install()
     solder.install()
+    holes.install()
     undo.install()  # last: its undo handlers go first (the boards take their data back before the others read it)
     bpy.app.handlers.load_post.append(_file_loaded)
     bpy.app.handlers.frame_change_pre.append(phase.on_frame)
@@ -2968,6 +2969,7 @@ def unregister():
     findings_draw.uninstall()
     findings_markers.uninstall()
     solder.uninstall()
+    holes.uninstall()
     undo.uninstall()
     edge_plating.uninstall()
     for name in _scene_properties():
