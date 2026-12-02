@@ -297,8 +297,10 @@ def fill_single():
 
 def drills():
     """The wall of a round or oblong drill: a rounded-rectangle outline swept from
-    the object's z up by Depth. The hole itself is see-through (holes.py)."""
-    group, source, sink = _group("KLS_Drills_v2", (("Material", "NodeSocketMaterial"),
+    the object's z up by Depth. The hole itself is see-through (holes.py). A mesh whose
+    points carry `kls_wall` is that wall already, trimmed where another drill overlaps
+    (apply._trim_walls): it passes through as it is."""
+    group, source, sink = _group("KLS_Drills_v3", (("Material", "NodeSocketMaterial"),
                                                     ("Width", "NodeSocketFloat"),
                                                     ("Height", "NodeSocketFloat"),
                                                     ("Depth", "NodeSocketFloat")))
@@ -338,16 +340,30 @@ def drills():
     wall = nodes.new("GeometryNodeCurveToMesh")
     links.new(normal.outputs["Curve"], wall.inputs["Curve"])
     links.new(profile.outputs["Curve"], wall.inputs["Profile Curve"])
-    flat = nodes.new("GeometryNodeSetShadeSmooth")
-    flat.inputs["Shade Smooth"].default_value = False
-    links.new(wall.outputs["Mesh"], flat.inputs["Mesh"])
+    built = nodes.new("GeometryNodeInputNamedAttribute")
+    built.data_type = "BOOLEAN"
+    built.inputs["Name"].default_value = "kls_wall"
+    anchor = nodes.new("FunctionNodeBooleanMath")
+    anchor.operation = "NOT"
+    links.new(built.outputs["Attribute"], anchor.inputs[0])
     on_points = nodes.new("GeometryNodeInstanceOnPoints")
     links.new(source.outputs["Geometry"], on_points.inputs["Points"])
-    links.new(flat.outputs["Mesh"], on_points.inputs["Instance"])
+    links.new(anchor.outputs[0], on_points.inputs["Selection"])
+    links.new(wall.outputs["Mesh"], on_points.inputs["Instance"])
     realized = nodes.new("GeometryNodeRealizeInstances")
     links.new(on_points.outputs["Instances"], realized.inputs["Geometry"])
+    trimmed = nodes.new("GeometryNodeDeleteGeometry")  # a trimmed wall as it is, without the anchor point
+    trimmed.domain = "POINT"
+    links.new(source.outputs["Geometry"], trimmed.inputs["Geometry"])
+    links.new(anchor.outputs[0], trimmed.inputs["Selection"])
+    joined = nodes.new("GeometryNodeJoinGeometry")
+    links.new(trimmed.outputs["Geometry"], joined.inputs["Geometry"])
+    links.new(realized.outputs["Geometry"], joined.inputs["Geometry"])
+    flat = nodes.new("GeometryNodeSetShadeSmooth")
+    flat.inputs["Shade Smooth"].default_value = False
+    links.new(joined.outputs["Geometry"], flat.inputs["Mesh"])
     painted = nodes.new("GeometryNodeSetMaterial")
-    links.new(realized.outputs["Geometry"], painted.inputs["Geometry"])
+    links.new(flat.outputs["Mesh"], painted.inputs["Geometry"])
     links.new(source.outputs["Material"], painted.inputs["Material"])
     links.new(painted.outputs["Geometry"], sink.inputs["Geometry"])
     return group

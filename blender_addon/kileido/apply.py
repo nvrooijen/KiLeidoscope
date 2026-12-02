@@ -459,6 +459,7 @@ def _apply_drills(header, arrays):
         return
     active = set()
     hole_rows = []
+    walls = []  # per drill: (object, drill width, drill height, wall inset) for _trim_walls
     # per drill its pad's footprint and number (an older bridge sends none)
     drill_pads = header.get("drill_pads") or [None] * len(arrays["drill_item"])
     for row, index, angle, oval, plated, owner in zip(arrays["drill"], arrays["drill_item"], arrays["drill_angle"],
@@ -466,6 +467,8 @@ def _apply_drills(header, arrays):
         pad_id = header["ids"][int(index)]
         obj = owned_object(f"KLS F.Cu drill {pad_id}")
         obj["kls_drill"] = 1
+        if "kls_wall" in obj.data.attributes:  # trimmed before: back to the anchor point
+            obj.data.clear_geometry()
         single_point(obj.data)
         x, y = (float(v) for v in transform.xy_m(np.asarray(row[:2], dtype=np.int32).reshape(1, 2),
                                                   board.origin_nm)[0])
@@ -478,6 +481,7 @@ def _apply_drills(header, arrays):
         # board the metal base (all but its thin epoxy).
         bare = "ims_wall" if board.ims is not None else "board_core"
         inset = 2 * PLATED_WALL_INSET_M if plated else 0.0  # off a board edge that follows the drill
+        _retire_old_walls(obj)
         set_modifier(obj, board.groups["drills"], "plating" if plated else bare,
                      {"Width": width - inset, "Height": height - inset, "Depth": board.thickness_m})
         _smooth_walls(obj, not plated and board.ims is not None)
@@ -485,6 +489,7 @@ def _apply_drills(header, arrays):
         obj["kls_drill_size"] = (width, height)  # the reflowed solder fills it (solder.py)
         obj["kls_drill_oval"] = bool(oval)
         hole_rows.append((x, y, width, height, float(angle), bool(oval)))
+        walls.append((obj, width, height, inset))
         obj["kls_id"] = pad_id
         if owner is not None:  # whose pin goes through it (solder.py)
             obj["kls_fp_id"], obj["kls_pad_number"] = owner
@@ -497,10 +502,129 @@ def _apply_drills(header, arrays):
         if obj.get("kls_drill") and obj.name not in active:
             obj.data.clear_geometry()
             set_visible(obj, False)
+    _trim_walls(walls, board.thickness_m)
     rows = np.asarray(hole_rows, dtype=np.float64).reshape(-1, 6)
     holes.set_pads(rows[:, :2], rows[:, 2:4], rows[:, 4], rows[:, 5])
     if not board.in_snapshot:  # wires stand in the drills (a snapshot builds them at its end)
         wires.refresh()
+
+
+def _retire_old_walls(obj):
+    """Boards saved before drew walls with "KLS_Drills_v2", which takes no trimmed wall: its
+    modifier goes, and the smoothing behind it, which _smooth_walls adds back behind the new one."""
+    stale = obj.modifiers.get("KLS_Drills_v2")
+    if stale is None:
+        return
+    obj.modifiers.remove(stale)
+    smooth = obj.modifiers.get(board.groups["smooth_walls"].name)
+    if smooth is not None:
+        obj.modifiers.remove(smooth)
+
+
+WALL_STEP_M = 10e-6  # a trimmed wall's facets: this long on a straight side,
+WALL_ARC_FACETS = 48  # this many on each round end
+WALL_PROBE_M = 2e-6  # a facet is inside another drill when this far past it, outwards, is
+
+
+def _stadium(width, height):
+    """The outline (n, 2) of a round or oblong wall in its own frame, counter-clockwise:
+    a rectangle with half-circle ends, as nodes.drills draws it, finer for trimming."""
+    half, radius = 0.5 * abs(width - height), 0.5 * min(width, height)
+    pieces = []
+    for side in (1.0, -1.0):  # a straight side and the round end after it, then both mirrored
+        steps = int(np.ceil(2 * half / WALL_STEP_M)) if half > 0 else 0
+        if steps:
+            along = np.linspace(-half, half, steps, endpoint=False)
+            pieces.append(side * np.column_stack((along, np.full(steps, -radius))))
+        turn = np.linspace(-0.5 * np.pi, 0.5 * np.pi, WALL_ARC_FACETS, endpoint=False)
+        pieces.append(side * np.column_stack((half + radius * np.cos(turn), radius * np.sin(turn))))
+    outline = np.concatenate(pieces)
+    return outline if width >= height else outline[:, ::-1] * (-1.0, 1.0)  # long along y: turned 90 degrees
+
+
+def _core(x, y, width, height, angle):
+    """A wall's centre line (its two ends) and radius: the wall is everything that far from it."""
+    half = 0.5 * abs(width - height)
+    along = np.array((np.cos(angle), np.sin(angle)) if width >= height else (-np.sin(angle), np.cos(angle)))
+    return np.array((x, y)) - half * along, np.array((x, y)) + half * along, 0.5 * min(width, height)
+
+
+def _distance(points, start, end):
+    """Each point's distance to the segment start-end."""
+    span = end - start
+    length = float(span @ span)
+    t = np.clip((points - start) @ span / length, 0.0, 1.0) if length > 0 else np.zeros(len(points))
+    return np.linalg.norm(points - (start + t[:, None] * span), axis=1)
+
+
+def _trim_walls(walls, depth):
+    """Drills that overlap (a connector's L-shaped shell slot: a plated oval and an unplated
+    one) would each get their full wall, and the walls would cross the opening. Each keeps
+    only its facets outside every other drill, measured on the drills themselves (a plated
+    wall's PLATED_WALL_INSET_M left out). Where two drills only touch, both walls stay: the
+    fab's plated drill is oversize, so an unplated one that only meets its edge leaves the
+    plating. Lone drills keep the instanced wall (nodes.drills)."""
+    if len(walls) < 2:
+        return
+    shapes = [(obj, width, height, inset,
+               *_core(obj.location.x, obj.location.y, width, height, obj.rotation_euler.z))
+              for obj, width, height, inset in walls]
+    centres = np.array([[obj.location.x, obj.location.y] for obj, *_ in shapes])
+    reach = np.array([0.5 * max(width, height) for _obj, width, height, *_ in shapes])
+    order, widest = np.argsort(centres[:, 0]), float(reach.max())
+    near = [[] for _ in shapes]
+    for rank, i in enumerate(order):  # sweep along x: pairs whose round envelopes overlap
+        for j in order[rank + 1:]:
+            if centres[j, 0] - centres[i, 0] > reach[i] + widest:
+                break
+            if np.linalg.norm(centres[j] - centres[i]) < reach[i] + reach[j]:
+                near[i].append(j)
+                near[j].append(i)
+    for i, others in enumerate(near):
+        if not others:
+            continue
+        obj, width, height, inset = shapes[i][:4]
+        outline = _stadium(width, height)  # the drill's edge; the wall's has the same facets
+        ahead = np.roll(outline, -1, axis=0)
+        tangent = ahead - outline
+        outward = np.column_stack((tangent[:, 1], -tangent[:, 0]))
+        outward /= np.maximum(np.linalg.norm(outward, axis=1), 1e-15)[:, None]
+        probe = 0.5 * (outline + ahead) + WALL_PROBE_M * outward
+        turn = obj.rotation_euler.z
+        rotation = np.array(((np.cos(turn), -np.sin(turn)), (np.sin(turn), np.cos(turn))))
+        probe = probe @ rotation.T + centres[i]
+        inside = np.zeros(len(outline), bool)
+        for j in others:
+            start, end, radius = shapes[j][4:]
+            inside |= _distance(probe, start, end) < radius
+        if inside.any():
+            _trimmed_wall(obj.data, _stadium(width - inset, height - inset), ~inside, depth)
+
+
+def _trimmed_wall(mesh, outline, keep, depth):
+    """The wall's kept facets as the object's own mesh, its points marked `kls_wall` so
+    nodes.drills passes it through (inward normals and height as its instanced wall)."""
+    count = len(outline)
+    kept = np.flatnonzero(keep)
+    used = np.zeros(count, bool)
+    used[kept] = used[(kept + 1) % count] = True
+    index = np.cumsum(used) - 1
+    corners = outline[used]
+    points = len(corners)
+    coordinates = np.zeros((2 * max(points, 1), 3), np.float32)
+    coordinates[:points, :2] = coordinates[points:2 * points, :2] = corners
+    coordinates[points:2 * points, 2] = depth
+    low, high = index[kept], index[(kept + 1) % count]
+    loops = np.column_stack((low, low + points, high + points, high)).astype(np.int32).ravel()
+    mesh.clear_geometry()
+    mesh.vertices.add(len(coordinates))  # a drill all inside others: marked points, no wall
+    mesh.vertices.foreach_set("co", coordinates.ravel())
+    mesh.loops.add(len(loops))
+    mesh.loops.foreach_set("vertex_index", loops)
+    mesh.polygons.add(len(kept))
+    mesh.polygons.foreach_set("loop_start", np.arange(0, len(loops), 4, dtype=np.int32))
+    write_attribute(mesh, "kls_wall", "BOOLEAN", np.ones(len(coordinates), bool))
+    mesh.update(calc_edges=True)
 
 
 def _apply_solder(header, arrays):

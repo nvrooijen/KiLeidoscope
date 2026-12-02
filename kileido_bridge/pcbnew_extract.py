@@ -186,7 +186,8 @@ def extract(board_path, flex_names):
                 "drill_shape": _DRILL_SHAPES.get(pad.GetDrillShape()),  # an SMD pad's too, as KiCad's IPC API sends it
                 "drill_angle_rad": pad.GetOrientation().AsRadians(), "pin_name": pin_name, "pin_type": pin_type,
                 # The pad-to-die delay only matters to the live bridge's phase analysis: left out here.
-                "die_delay_ps": 0.0})
+                "die_delay_ps": 0.0,
+                "npth": pad.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH})  # unplated, also with a copper ring
         box = footprint.GetBoundingBox(False)  # without texts, as the IPC API's bounding box
         models = list(footprint.Models())
         data["footprints"].append({
