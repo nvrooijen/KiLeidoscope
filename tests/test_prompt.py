@@ -67,7 +67,8 @@ def test_request_names_run_stamp_rules_and_every_chosen_check():
     headings = [line for line in text.splitlines() if line.startswith("## ")]
     assert headings == ["## Rules", "## Checks to run", "## How to show each finding", "## Answer format (JSON)"]
     for rule in ("Do not modify", "uuid:5a222dbd", "net:USB_D+@F.Cu~42.10,18.75", "skipped", "confidence",
-                 "distance_mm", f"under {findings.MAX_TEXT} characters", "y points down"):
+                 "distance_mm", f"under {findings.MAX_TEXT} characters", "y points down",
+                 "the worst value you measured and where"):
         assert rule in text, rule
     for check in chosen:
         assert f"- {check.id}: {check.instruction}\n  Evidence wanted: {check.evidence}\n" in text

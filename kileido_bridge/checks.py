@@ -34,8 +34,9 @@ class Check:
     rules: tuple[str, ...] = ()  # findings.RULES the bridge applies to its findings; the prompt says so
 
 
-GROUPS = ("plane", "decap", "power", "dc", "hs", "dp", "emc", "analog", "thermal", "fab")
+GROUPS = ("placement", "plane", "decap", "power", "dc", "hs", "dp", "emc", "analog", "thermal", "fab")
 GROUP_TITLES = {
+    "placement": "Placement and grouping",
     "plane": "Return paths and planes",
     "decap": "Decoupling",
     "power": "Switching regulators",
@@ -49,6 +50,52 @@ GROUP_TITLES = {
 }
 
 CATALOGUE: tuple[Check, ...] = (
+    # Placement, before any track
+    Check("placement.mixed_groups", "placement", "Mixed part groups",
+          "Before looking at tracks, group the parts by function: each IC with the parts on the nets they "
+          "share (a converter with its inductor and capacitors, an op-amp with its feedback parts). Look at "
+          "both sides of the board at once. Find groups that lie through each other, parts that stand in "
+          "another group, and groups split over the two sides (a capacitor right under its own IC is fine). "
+          "Draw a distance from the stray part's pad to the pin it serves (limit_is max) and an area per "
+          "group.",
+          "the groups with their references, the stray part and the IC pad it serves, distance_mm",
+          ("distance", "area", "highlight", "arrow"),
+          values=("distance_mm",)),
+    Check("placement.opposite_noisy", "placement", "Opposite an inductor or switch node",
+          "For every power inductor, transformer and switch node (its pads and copper), list what lies "
+          "straight opposite on the other side of the board. Look through the board: planes between do not "
+          "take a part off the list. Find ICs with analog pins, analog parts, crystals and sensors there. "
+          "Name the pins, the planes between and any openings in them at that spot. Draw a distance from "
+          "the inductor or a switch node pad to the pin opposite (limit_is min; measured as seen from "
+          "above, so 0 mm is straight opposite) and isolate the two parts.",
+          "inductor or switch node pad, the pins opposite, the planes between, distance_mm",
+          ("distance", "isolate", "highlight"),
+          values=("distance_mm",)),
+    Check("placement.converter_caps", "placement", "Converter caps far or opposite",
+          "Find switching regulators with an input or output capacitor on the other side of the board or "
+          "away from the pin it serves, also when a smaller one sits close. Give the side and distance of "
+          "each and, where the nets show it, which one carries the switched current (a buck's input, a "
+          "boost's output). Draw a distance from the cap pad to the regulator or inductor pin (limit_is max) "
+          "and highlight the cap.",
+          "regulator reference, cap reference and side, the pin it serves, distance_mm",
+          ("distance", "highlight", "ghost"),
+          values=("distance_mm",), rules=("decap_pair",)),
+    Check("placement.analog_filter_far", "placement", "Analog filter parts far",
+          "Find filter parts of analog pins (the capacitor, series resistor or divider of an ADC, reference "
+          "or op-amp input) placed far from that pin, so the last stretch of track picks up noise after the "
+          "filter. Draw a distance from the part's pad to the pin (rule of thumb about 2 mm for the "
+          "capacitor, limit_is max).",
+          "part reference, IC pad, distance_mm",
+          ("distance", "highlight", "ghost"),
+          values=("distance_mm",), rules=("same_net",)),
+    Check("placement.region", "placement", "Region to place again",
+          "Do not take the placement as given. Where several problems in one region come from where the parts "
+          "stand, report that region once as one to place again: name the problems behind it and the order "
+          "you would place its parts in. The problems keep their own findings, without a small repair as "
+          "fix. Draw an area around the region and a distance that shows the worst of them.",
+          "the region, its parts, the findings behind it, the worst distance_mm",
+          ("distance", "area", "highlight", "label"),
+          values=("distance_mm",)),
     # Return paths and planes
     Check("plane.gap_crossing", "plane", "Plane gap crossing",
           "Find signal tracks that cross a split, slot or void in their reference plane (the plane "
@@ -99,6 +146,16 @@ CATALOGUE: tuple[Check, ...] = (
           "plane net and layer as net@layer, fill share in fill_pct",
           ("plane_islands", "area", "highlight", "label"),
           values=("fill_pct",)),
+    Check("plane.local_voids", "plane", "Ground cut up locally",
+          "Judge the ground by its worst spot, not by the board's average. On each ground plane, take the "
+          "spot of about 5 x 5 mm with the least copper, and the longest hole where the openings of "
+          "neighbouring vias have merged. On the outer pours, find ground broken into pieces and the vias "
+          "that tie each piece. Look first under ICs with analog pins, converters and fast tracks; leave out "
+          "layers that carry a power pour there on purpose. Draw plane_islands for the net and layer, and an "
+          "area on the spot.",
+          "plane net and layer as net@layer, the spot, its fill in fill_pct, the length of the hole in gap_mm",
+          ("plane_islands", "area", "label"),
+          values=("fill_pct", "gap_mm")),
     Check("plane.weak_tie", "plane", "Weak plane tie",
           "Find plane pieces joined to the rest of the plane only by a single via or a thin neck of copper. "
           "Draw plane_islands for the net and layer, and highlight the via or the neck.",
