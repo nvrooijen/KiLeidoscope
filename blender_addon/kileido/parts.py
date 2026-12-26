@@ -51,7 +51,7 @@ board.model_objects_by_fp in place of KiCad's models. So they follow the footpri
 with KiCad's model visibility, fade in X-ray, cut open and fold as KiCad's models do. A
 footprint without a KiCad model gets its part too. Objects may carry a role, kls_role:
 "case" fades when X-ray opens the selected part, "contacts" take solder, "field" is placed
-hidden; any other stays as it is.
+hidden, "substrate" (what the part is built on) stays; any other stays as it is.
 
 A library that cannot be used for a footprint (an index KiLeidoscope cannot follow, a
 part that fails to place) leaves that footprint KiCad's model and says so in the Parts

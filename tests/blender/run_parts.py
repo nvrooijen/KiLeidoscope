@@ -343,6 +343,19 @@ def main():
     check(all(node.name.startswith(parts.STAGE_PREFIX) for node in part.material_slots[0].material.node_tree.nodes
               if node.type == "GROUP" and node.node_tree.name.startswith("KLS")),
           "KiLeidoscope's stages are named as STAGE_PREFIX promises")
+    # an LED's dome (the clear cover of a part that glows): lit, it stays as it is; off, it fades with the cases
+    dome = next(obj for obj in board.collection.all_objects
+                if obj.get("kls_role") == "cover" and obj.get("kls_model_fp_id") == insides_of("J4").get("kls_model_fp_id"))
+    for glow, see in ((1.0, 0.0), (0.0, 1.0)):
+        dome[focus.GLOW] = glow
+        dome.update_tag()
+        focus.refresh()
+        bpy.context.view_layer.update()
+        shown = tuple(dome.evaluated_get(bpy.context.evaluated_depsgraph_get())[focus.FOCUS])
+        check(shown == (0.0, see, 0.0), f"an LED's dome at glow {glow} under Transparent cases: {shown}")
+    dome.driver_remove(f'["{focus.FOCUS}"]', 1)
+    del dome[focus.GLOW]
+    dome[focus.FOCUS] = (0.0, 1.0, 0.0)
     bpy.context.scene.kileido_see_through = False
     check(not part.get(focus.SEE_THROUGH), "transparent cases off")
     check(core.hide_get() and core.hide_render, "transparent cases off: insides closed in again")
