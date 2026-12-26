@@ -16,6 +16,9 @@ A perspective camera's depth step grows with distance^2 / clip_start, so close u
 margin is no help: 150 mm from a board with clip_start 0.1 mm, sheets 2 um apart or less
 swapped places (measured, tests/blender/run_render_depth.py), and a film capacitor's
 0.5 um metal coat flickered. There clip_start goes to at least half the nearest depth.
+That needs the camera where it is in the frame being rendered: at render_pre an animation
+still has the frame before (a camera flying in would lose the board), so there only the
+margin is applied, and the rest once the render has moved to its frame (`_frame_set`).
 """
 
 import math
@@ -29,10 +32,12 @@ MARGIN_M = 1.0  # a 2 m range still resolves ~0.1 um
 NEAR_SHARE = 0.5  # perspective: clip_start at least this share of the nearest depth
 GEOMETRY = {"MESH", "CURVE", "CURVES", "SURFACE", "META", "FONT", "POINTCLOUD", "VOLUME", "GREASEPENCIL"}
 _saved = {}  # camera datablock name -> (clip_start, clip_end) set by the user
+_rendering = {}  # scene name -> its view layers fitted in the frame being rendered
 
 
-def rendered_objects(scene):
-    """The scene's objects that render: not hidden themselves, and in a collection that renders."""
+def rendered_objects(scene, layer=None):
+    """The scene's objects that render (in the view layer named `layer`, else in any used): not hidden themselves, and
+    in a collection that renders."""
     names = set()
 
     def visit(layer):
@@ -43,7 +48,7 @@ def rendered_objects(scene):
             visit(child)
 
     for view_layer in scene.view_layers:
-        if view_layer.use:
+        if view_layer.use if layer is None else view_layer.name == layer:
             visit(view_layer.layer_collection)
     return [obj for obj in scene.objects if obj.name in names]
 
@@ -85,30 +90,35 @@ def nearest_in_view(box, sides):
     return low
 
 
-def depth_range(scene, camera):
+def depth_range(scene, camera, depsgraph=None):
     """Nearest and farthest depth (m, along the view axis) of render-visible geometry. For a perspective camera the
-    nearest is that of the part in view: a wall that runs on behind the camera is as near as what shows of it."""
-    to_camera = camera.matrix_world.inverted()
+    nearest is that of the part in view: a wall that runs on behind the camera is as near as what shows of it.
+    `depsgraph`: a render's, everything taken where it is in the frame that renders."""
+    def now(obj):
+        return obj if depsgraph is None else obj.evaluated_get(depsgraph)
+
+    seen = now(camera)
+    to_camera = seen.matrix_world.inverted()
     boxes = []
 
     def visit(obj, matrix, level):
         if obj.instance_type == "COLLECTION" and obj.instance_collection is not None and level < 8:
             offset = matrix @ Matrix.Translation(-Vector(obj.instance_collection.instance_offset))
             for child in obj.instance_collection.all_objects:
-                visit(child, offset @ child.matrix_world, level + 1)
+                visit(child, offset @ now(child).matrix_world, level + 1)
         if obj.type not in GEOMETRY:
             return
-        box = [to_camera @ (matrix @ Vector(corner)) for corner in obj.bound_box]
+        box = [to_camera @ (matrix @ Vector(corner)) for corner in now(obj).bound_box]
         depths = [-corner.z for corner in box]
         boxes.append((min(depths), max(depths), box))
 
-    for obj in rendered_objects(scene):
+    for obj in rendered_objects(scene, depsgraph.view_layer.name if depsgraph is not None else None):
         if obj != camera:
-            visit(obj, obj.matrix_world, 0)
+            visit(obj, now(obj).matrix_world, 0)
     low = min((box[0] for box in boxes), default=math.inf)
     high = max((box[1] for box in boxes), default=-math.inf)
     if camera.data.type == "PERSP" and boxes:
-        sides, low = view_sides(scene, camera), math.inf
+        sides, low = view_sides(scene, seen), math.inf
         for nearest, _farthest, box in sorted(boxes, key=lambda item: item[0]):
             if nearest >= low:
                 break
@@ -116,17 +126,18 @@ def depth_range(scene, camera):
     return low, high
 
 
-def fit(scene):
-    """Narrow the scene camera's clip range for this frame; returns the range set, or None."""
+def fit(scene, depsgraph=None, close=True):
+    """Narrow the scene camera's clip range for this frame; returns the range set, or None. `depsgraph`: as for
+    `depth_range`. `close` False: by the margin alone, which a frame's move of the camera stays within."""
     camera = scene.camera
     if scene.render.engine != "BLENDER_EEVEE" or camera is None or camera.type != "CAMERA":
         return None
     data = camera.data
-    low, high = depth_range(scene, camera)
+    low, high = depth_range(scene, camera, depsgraph)
     if not math.isfinite(low):
         return None
     near = max(data.clip_start, low - MARGIN_M)
-    if data.type == "PERSP":
+    if data.type == "PERSP" and close:
         near = max(near, low * NEAR_SHARE)
     far = min(data.clip_end, high + MARGIN_M)
     if far <= near or (near, far) == (data.clip_start, data.clip_end):
@@ -147,15 +158,29 @@ def restore():
 @persistent
 def _render_pre(scene, *_unused):
     restore()  # a cancelled frame may not have reached render_post
-    fit(scene)
+    fit(scene, close=False)  # (an animation's objects are still where the frame before had them)
+    _rendering[scene.name] = set()
+
+
+@persistent
+def _frame_set(scene, depsgraph=None, *_unused):
+    """The render has moved to its frame: the range by where everything is in it, once per view layer (the other
+    moments motion blur asks for keep the frame's). Blender takes a handler's change into the frame."""
+    fitted = _rendering.get(scene.name)
+    if fitted is None or depsgraph is None or depsgraph.mode != "RENDER" or depsgraph.view_layer.name in fitted:
+        return
+    fitted.add(depsgraph.view_layer.name)
+    restore()
+    fit(scene, depsgraph)
 
 
 @persistent
 def _render_done(_scene, *_unused):
+    _rendering.clear()
     restore()
 
 
-HANDLERS = (("render_pre", _render_pre), ("render_post", _render_done),
+HANDLERS = (("render_pre", _render_pre), ("frame_change_post", _frame_set), ("render_post", _render_done),
             ("render_cancel", _render_done), ("render_complete", _render_done))
 
 

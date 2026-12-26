@@ -50,6 +50,20 @@ def red_share(scene):
     return float((rgb[:, 0] > rgb[:, 1]).mean())
 
 
+def animated(scene):
+    """The animation rendered: per frame, the shares of the picture that show the sheet on top and the one under it."""
+    stem = Path(tempfile.gettempdir()) / "kileido_render_depth_"
+    scene.render.filepath = str(stem)
+    bpy.ops.render.render(animation=True)
+    shares = []
+    for frame in range(scene.frame_start, scene.frame_end + 1):
+        image = bpy.data.images.load(f"{stem}{frame:04d}.png", check_existing=False)
+        rgb = np.array(image.pixels[:], np.float32).reshape(-1, 4)[:, :3]
+        bpy.data.images.remove(image)
+        shares.append((float((rgb[:, 1] > 0.5).mean()), float((rgb[:, 0] > 0.5).mean())))
+    return shares
+
+
 def main():
     scene = bpy.context.scene
     for obj in list(bpy.data.objects):
@@ -74,6 +88,25 @@ def main():
     print("under sheet showing: %.3f without the fit, %.3f with it" % (before, after))
     assert before > 0.1 and after == 0.0, (before, after)
     assert math.isclose(data.clip_start, 1e-4, rel_tol=1e-5) and math.isclose(data.clip_end, 20.0)
+
+    # A camera flying in, and out again: each frame by where the camera is in it, not where the frame before had it.
+    here = camera.location.copy()
+    for frame, far in ((1, 10.0), (2, 1.0), (3, 10.0), (4, 1.0)):
+        camera.location = here * far
+        camera.keyframe_insert("location", frame=frame)
+    scene.frame_start, scene.frame_end = 1, 4
+    scene.frame_set(1)
+    for blur in (False, True):
+        scene.render.use_motion_blur, scene.render.motion_blur_shutter = blur, 0.01
+        shown = animated(scene)
+        print("fly-in, motion blur %s: (over, under) per frame %s" % (blur, shown))
+        assert all(over > 0.99 and under == 0.0 for over, under in (shown[1], shown[3])), shown  # close up
+        assert all(over + under > 0.02 for over, under in (shown[0], shown[2])), shown  # far off: there, small
+        assert math.isclose(data.clip_start, 1e-4, rel_tol=1e-5) and math.isclose(data.clip_end, 20.0)
+    scene.render.use_motion_blur = False
+    camera.animation_data_clear()
+    camera.location = here
+    bpy.context.view_layer.update()
 
     # Half the nearest thing that renders; a collection that does not render does not count.
     hidden = bpy.data.collections.new("hidden")
