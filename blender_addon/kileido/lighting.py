@@ -76,20 +76,6 @@ MIN_EXPOSURE = 0.3
 REFLECTIONS = ("interior", "studio", "courtyard", "city", "forest", "sunrise", "sunset", "night")
 DEFAULT_REFLECTIONS = "interior"
 REFLECTION_STRENGTH = 1.0
-# The HDRI's bright spots as lights (reflection_lights): the world can only show the HDRI to
-# glossy rays through a Light Path node, which Cycles' light sampling cannot see, so a
-# reflected window or lamp was found only when a glossy ray happened to hit it: at a few
-# dozen samples a highlight came and went from frame to frame (measured on the charger,
-# 2026-12-15; interior.exr's brightest pixel is 33 000 times its mean). Everything brighter
-# than HOT_SPOT_FACTOR times the HDRI's mean radiance leaves the world (clamped per channel)
-# and comes back as sun lamps seen only by glossy rays, which Cycles samples directly. The
-# remainder and the lamps add up to the HDRI exactly; each lamp is a disk of the hot spot's
-# solid angle, no larger than HOT_SPOT_MAX_DEG across (larger spots are split).
-HOT_SPOT_FACTOR = 2.0
-HOT_SPOT_MAX_DEG = 30.0
-HOT_SPOT_MIN_SHARE = 0.002  # spots with less of the extracted light join their nearest lamp
-REFLECTION_LIGHT = "KLS reflection light"
-CLAMP = "KLS reflection clamp"
 # Shaded flat colours (shading.lit_flat_group): the softboxes at their default power give
 # a face under them 1.86 times its colour as diffuse light (measured, Cycles and EEVEE);
 # scaled so that face shows its flat colour, with the ambient share.
@@ -121,7 +107,6 @@ def apply_settings(_scene=None, _context=None):
             for obj in collection.objects:
                 if obj.type == "LIGHT" and obj.get("kls_studio_side"):
                     obj.data.energy = softbox_energy(obj.get("kls_scale", 1.0))
-        reflection_lights(scene)
     # Shaded flat colours as bright as flat under the default light, whatever the mask.
     shading.set_lit_gain(LIT_GAIN / exposure())
     cut.place_light(scene)  # the cut light follows the softboxes' strength
@@ -284,168 +269,6 @@ def _studio_environment(world):
     _set_value(nodes["KLS reflections"].inputs["Strength"], REFLECTION_STRENGTH * exposure())  # as the softboxes
     links.new(environment.outputs[0], pick.inputs[1])
     links.new(pick.outputs[0], mix.inputs[1])
-    clamp_reflections(world)
-
-
-def clamp_reflections(world):
-    """The world's reflection HDRI without its hot spots (reflection_lights carries them):
-    a per-channel minimum at HOT_SPOT_FACTOR times the HDRI's mean, between the image and
-    the reflections' Background. Any world built with KiLeidoscope's node names."""
-    tree = world.node_tree if world is not None else None
-    if tree is None:
-        return
-    texture, shine = tree.nodes.get("KLS reflection image"), tree.nodes.get("KLS reflections")
-    if texture is None or shine is None or texture.image is None:
-        return
-    clamp = tree.nodes.get(CLAMP)
-    if clamp is None:
-        clamp = tree.nodes.new("ShaderNodeVectorMath")
-        clamp.name = clamp.label = CLAMP
-        clamp.operation = "MINIMUM"
-        clamp.location = (texture.location.x + 150, texture.location.y - 150)
-    level = hot_spots(texture.image)["level"]
-    _set_value(clamp.inputs[1], (level, level, level))
-    if not (clamp.inputs[0].is_linked and clamp.inputs[0].links[0].from_node == texture):
-        tree.links.new(texture.outputs["Color"], clamp.inputs[0])
-    if not (shine.inputs["Color"].is_linked and shine.inputs["Color"].links[0].from_node == clamp):
-        tree.links.new(clamp.outputs[0], shine.inputs["Color"])
-
-
-_HOT_SPOTS = {}
-
-
-def hot_spots(image):
-    """{"level": the clamp radiance, "lamps": [(direction, rgb irradiance, angle rad)]} for an
-    equirectangular HDRI as Cycles maps it (u = 0.5 - atan2(y, x) / 2pi, v = 0.5 + asin(z) / pi,
-    checked against renders 2026-12-15); cached per file."""
-    import numpy as np
-
-    key = (bpy.path.abspath(image.filepath), tuple(image.size))
-    if key in _HOT_SPOTS:
-        return _HOT_SPOTS[key]
-    width, height = image.size
-    pixels = np.empty(width * height * 4, np.float32)
-    image.pixels.foreach_get(pixels)
-    rgb = pixels.reshape(height, width, 4)[:, :, :3].astype(np.float64)
-    latitude = ((np.arange(height) + 0.5) / height - 0.5) * math.pi
-    longitude = (0.5 - (np.arange(width) + 0.5) / width) * 2 * math.pi
-    solid = np.repeat((np.cos(latitude) * (2 * math.pi / width) * (math.pi / height))[:, None], width, 1)
-    direction = np.stack([np.cos(latitude)[:, None] * np.cos(longitude)[None, :],
-                          np.cos(latitude)[:, None] * np.sin(longitude)[None, :],
-                          np.repeat(np.sin(latitude)[:, None], width, 1)], -1)
-    weights = np.array([0.2126, 0.7152, 0.0722])
-    level = HOT_SPOT_FACTOR * float(((rgb @ weights) * solid).sum() / (4 * math.pi))
-    excess = np.maximum(rgb - level, 0.0)
-    mask = (excess > 0).any(2)
-    # connected hot spots (4-neighbours, wrapping round in longitude)
-    label = np.full((height, width), -1, np.int32)
-    spots = []
-    for row, col in zip(*np.nonzero(mask)):
-        if label[row, col] >= 0:
-            continue
-        label[row, col] = len(spots)
-        stack, members = [(row, col)], []
-        while stack:
-            r, c = stack.pop()
-            members.append((r, c))
-            for rr, cc in ((r + 1, c), (r - 1, c), (r, (c + 1) % width), (r, (c - 1) % width)):
-                if 0 <= rr < height and mask[rr, cc] and label[rr, cc] < 0:
-                    label[rr, cc] = len(spots)
-                    stack.append((rr, cc))
-        spots.append(np.array(members))
-    max_half = math.radians(HOT_SPOT_MAX_DEG) / 2
-
-    def lamp(members):
-        r, c = members[:, 0], members[:, 1]
-        power = excess[r, c] * solid[r, c, None]  # irradiance at normal incidence, per channel
-        luminance = power @ weights
-        axis = (direction[r, c] * luminance[:, None]).sum(0)
-        axis /= max(np.linalg.norm(axis), 1e-12)
-        return axis, power.sum(0), solid[r, c].sum(), direction[r, c] @ axis
-
-    pieces, queue = [], list(spots)
-    while queue:
-        members = queue.pop()
-        axis, power, omega, cosines = lamp(members)
-        if len(members) > 1 and math.acos(min(1.0, cosines.min())) > max_half:
-            # split across its widest direction: two k-means steps on the unit directions
-            far = direction[members[:, 0], members[:, 1]][np.argmin(cosines)]
-            centres = np.stack([axis, far])
-            for _ in range(6):
-                side = (direction[members[:, 0], members[:, 1]] @ centres.T).argmax(1)
-                if side.min() == side.max():
-                    break
-                for k in (0, 1):
-                    m = direction[members[side == k, 0], members[side == k, 1]].sum(0)
-                    centres[k] = m / max(np.linalg.norm(m), 1e-12)
-            if side.min() != side.max():
-                queue += [members[side == 0], members[side == 1]]
-                continue
-        pieces.append([axis, power, omega])
-    total = sum(float(p[1] @ weights) for p in pieces) or 1.0
-    kept = [p for p in pieces if float(p[1] @ weights) >= HOT_SPOT_MIN_SHARE * total] or pieces[:1]
-    for p in pieces:
-        if not any(p is q for q in kept):  # its light goes to the nearest kept lamp
-            near = max(kept, key=lambda q: float(q[0] @ p[0]))
-            near[1] = near[1] + p[1]
-    lamps = [(tuple(float(x) for x in axis), tuple(float(x) for x in power),
-              2 * math.acos(max(-1.0, 1 - omega / (2 * math.pi)))) for axis, power, omega in kept]
-    lamps.sort(key=lambda lamp: -sum(lamp[1]))
-    _HOT_SPOTS[key] = {"level": level, "lamps": lamps}
-    return _HOT_SPOTS[key]
-
-
-def reflection_lights(scene=None, world=None):
-    """Sun lamps for the reflection HDRI's hot spots, seen only by glossy rays (Cycles' ray
-    visibility, EEVEE's light factors), in the studio lights' collection, at the world's
-    reflection strength; none with reflections off. Runs whoever owns the lighting: a studio
-    add-on that copies KiLeidoscope's world (with its clamp) calls it too."""
-    scene = scene or bpy.context.scene
-    world = world or scene.world
-    collection = _lights_collection(scene)
-    if collection is None:
-        return
-    tree = world.node_tree if world is not None else None
-    texture = tree.nodes.get("KLS reflection image") if tree is not None else None
-    shine = tree.nodes.get("KLS reflections") if tree is not None else None
-    pick = tree.nodes.get("KLS reflection pick") if tree is not None else None
-    lamps, strength = [], 0.0
-    in_use = pick is not None and pick.outputs[0].is_linked  # reflections off: the fill goes straight to the mix
-    if in_use and texture is not None and shine is not None and texture.image is not None and tree.nodes.get(CLAMP) is not None:
-        lamps, strength = hot_spots(texture.image)["lamps"], shine.inputs["Strength"].default_value
-    old = sorted((obj for obj in collection.objects if obj.get("kls_reflection")), key=lambda obj: obj.name)
-    for obj in old[len(lamps):]:
-        data = obj.data
-        bpy.data.objects.remove(obj)
-        if data is not None and data.users == 0:
-            bpy.data.lights.remove(data)
-    for index, (axis, power, angle) in enumerate(lamps):
-        obj = old[index] if index < len(old) else None
-        if obj is None:
-            name = f"{REFLECTION_LIGHT} {index + 1:02d}"
-            obj = bpy.data.objects.new(name, bpy.data.lights.new(name, "SUN"))
-            obj["kileido_owned"] = 1
-            obj["kls_reflection"] = 1
-            collection.objects.link(obj)
-        data = obj.data
-        peak = max(power) or 1.0
-        if abs(data.energy - peak * strength) > 1e-6 * max(1.0, peak):
-            data.energy = peak * strength
-        color = tuple(c / peak for c in power)
-        if any(abs(a - b) > 1e-6 for a, b in zip(data.color, color)):
-            data.color = color
-        if abs(data.angle - angle) > 1e-7:
-            data.angle = angle
-        data.diffuse_factor, data.volume_factor = 0.0, 0.0
-        data.specular_factor, data.transmission_factor = 1.0, 1.0
-        for ray, seen in (("visible_camera", False), ("visible_diffuse", False), ("visible_glossy", True),
-                          ("visible_transmission", True), ("visible_volume_scatter", False)):
-            if getattr(obj, ray) != seen:
-                setattr(obj, ray, seen)
-        rotation = (-Vector(axis)).to_track_quat("-Z", "Y").to_euler()  # light travels from the spot inward
-        if any(abs(a - b) > 1e-7 for a, b in zip(obj.rotation_euler, rotation)):
-            obj.rotation_euler = rotation
-        obj.hide_render = False
 
 
 def _board_bounds():
@@ -574,5 +397,4 @@ def ensure_studio_lights():
         space.shading.use_scene_lights = True
         space.shading.use_scene_lights_render = True
     fit_to_boards()
-    reflection_lights(scene)
     return collection
