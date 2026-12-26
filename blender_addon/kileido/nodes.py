@@ -595,7 +595,7 @@ def vias():
     drill = _named(nodes, "drill")
     top = _named(nodes, "z_top")
     bottom = _named(nodes, "z_bottom")
-    bore =math("MAXIMUM", math("MULTIPLY_ADD", source.outputs["Plating"], -2.0, drill), math("MULTIPLY", drill, 0.2))
+    bore = math("MAXIMUM", math("MULTIPLY_ADD", source.outputs["Plating"], -2.0, drill), math("MULTIPLY", drill, 0.2))
     circle = nodes.new("GeometryNodeMeshCircle")
     circle.fill_type = "NGON"
     circle.inputs["Vertices"].default_value = VIA_VERTICES
