@@ -100,7 +100,7 @@ The copy is the board as KiCad has it at that moment, unsaved edits included, wi
 Under **Copy prompt** the column follows the review:
 
 - *Waiting for the LLM… prompt copied 2 min ago* until the LLM starts.
-- *Run 12: check 30 of 65 — plane.edge_run*, with a bar and the LLM's own note of what it is doing, if it keeps the small progress file the request asks for (it is optional, to spare tokens).
+- *Run 12: check 30 of 72 — plane.edge_run*, with a bar and the LLM's own note of what it is doing, if it keeps the small progress file the request asks for (it is optional, to spare tokens).
 - *No update for 6 min — the LLM may have stalled or be waiting for your approval* when nothing has changed for a while. Agent tools often stop to ask before writing a file: look at the tool.
 
 How long a review takes depends on the LLM, the tool and the board: a full review with all 72 checks can take a good while, the three quick checks much less. The answer lands in the column the moment the file is written.

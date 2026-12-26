@@ -131,6 +131,9 @@ def test_through_hole_pad_from_the_drill():
     snapshot = replace(board(), pads=board().pads + (hole,))
     (entry,) = [p for p in parsed(snapshot)["footprints"][-1]["pads"] if p["number"] == ""]
     assert (entry["type"], entry["layers"], entry["w"], entry["h"], entry["drill"]) == ("npth", [], 1, 1, 1)
+    ringed = fixture_snapshot()  # J1's again, unplated: a copper ring alone does not plate it
+    ringed = replace(ringed, pads=tuple(replace(pad, npth=True) if pad.drill else pad for pad in ringed.pads))
+    assert parsed(ringed)["footprints"][0]["pads"][0]["type"] == "npth"
 
 
 def test_rotation_and_side_match_kicad():
