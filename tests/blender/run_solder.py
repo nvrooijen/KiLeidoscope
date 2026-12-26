@@ -534,10 +534,12 @@ def main():
     assert solder.last_build()["joints"] == 1
     drill["kls_pad_number"] = "1"
     vendor.data.materials[0] = grey
-    # ... and a library part's object with a role only by that role: its case holds no solder
+    # ... and whatever role a library part gives what is in the pad's hole: a stamped shell's
+    # leg is its "case", and soldered (from the real outlines: solder._shaped)
     vendor["kls_role"] = "case"
     solder.refresh()
-    assert solder.last_build()["joints"] == 0
+    assert solder.last_build()["joints"] == 1
+    assert signed_volume(objects[joint]) > 0
     state.board.model_objects_by_fp[J1].remove(vendor.name)
 
     # A pin ending inside the board (above mid-board): found just inside the face it leaves by

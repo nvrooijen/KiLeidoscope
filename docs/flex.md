@@ -158,7 +158,7 @@ A bend without a radius in its text is drawn at the static figure, rounded up to
 ## What is drawn
 
 - **The flex** is drawn thin, at the thickness of its own copper layers and polyimide, with a short slope where it leaves rigid board. It is drawn that way flat too, so the flex always looks like flex.
-- **Polyimide and coverlay**: the flex's body in amber polyimide, its outer faces in the coverlay's colour where the mask would be. Copper under amber coverlay shows as copper; under black or white coverlay it takes the film's colour, as copper under solder mask does. Coverlay openings keep the board's finish.
+- **Polyimide and coverlay**: the flex's body in amber polyimide, its outer faces in the coverlay's colour where the mask would be. On a flex whose copper is the board's own F.Cu and B.Cu, that copper lies inside the coverlay at its own height, so the flex is as thick as its stack-up and solder on another board meets its pads in their openings. Copper under amber coverlay shows as copper; under black or white coverlay it takes the film's colour, as copper under solder mask does. Coverlay openings are clear and keep the board's finish.
 - **Folding**: the board is shown through folded copies of its objects, cut along every bend, and bent in Geometry Nodes, so the handles fold it smoothly. Parts sit where the board under them goes, also in a bend's curve.
 - **Stiffeners**: solids of their thickness against the flex's top or bottom, with their holes, in polyimide, laminate or metal.
 - **Hatched fills**: KiCad shapes filled with a hatch or cross-hatch are drawn with KiCad's own hatch.

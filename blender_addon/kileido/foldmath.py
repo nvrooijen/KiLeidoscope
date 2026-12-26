@@ -98,6 +98,7 @@ class Plan(NamedTuple):
     wrapped: dict = None  # region -> the wrap bending it or what it hangs off
     attach: dict = None  # region -> the bend it (or what it hangs off) joins a wrapped region by
     ribbons: dict = None  # the first bend of a bend and twist sharing board -> their Ribbon
+    core: tuple = None  # where the board's body goes on the flex (`squeeze`); None: z_range
 
 
 class Ribbon(NamedTuple):
@@ -125,6 +126,17 @@ def world_xy(points_nm, origin_nm) -> np.ndarray:
     out = (points - np.asarray(origin_nm, dtype=np.float64)) * 1e-9
     out[:, 1] *= -1
     return out
+
+
+def flex_core(layers, span, coverlay, thickness):
+    """(bottom, top) z of the board's body on the flex. Where the flex's copper is the
+    board's own outer copper (F.Cu, B.Cu), that copper lies under the coverlay, so the body
+    is the polyimide between it; where the flex's copper is inner layers, the body is the
+    whole thin flex, coverlay included."""
+    bottom, top = span
+    low = bottom + thickness.get("B.Cu", 0.0) if layers[-1] == "B.Cu" else bottom - coverlay
+    high = top - thickness.get("F.Cu", 0.0) if layers[0] == "F.Cu" else top + coverlay
+    return (low, high) if low < high else (bottom - coverlay, top + coverlay)
 
 
 def flex_span(layers, heights, thickness):
@@ -206,7 +218,8 @@ def plan(report, origin_nm, heights, thickness):
         if found is not None:
             ribbons[found.first] = found
     return Plan(bends, regions, masks, order, zones, _transitions(zones, regions), z_mid,
-                (bottom - coverlay, top + coverlay), handles, parents, joins, wrapped, attach, ribbons)
+                (bottom - coverlay, top + coverlay), handles, parents, joins, wrapped, attach, ribbons,
+                flex_core(report["layers"], (bottom, top), coverlay, thickness))
 
 
 def mask_dtype(count):
@@ -411,10 +424,9 @@ def tags(points, fold_plan):
     return mask, zone, wrap
 
 
-def thin(points, fold_plan, body_range):
-    """Flat points with the flex zones' z squeezed into the thin flex: the board's top and
-    what lies on it (mask, silkscreen) onto the flex's top, its bottom onto the flex's
-    bottom, anything between clamped. A RAMP_M slope joins it to the rigid board."""
+def thin(points, fold_plan, body_range, kind="board"):
+    """Flat points with the flex zones' z squeezed into the thin flex (`squeeze`, for what
+    `kind` of object they are). A RAMP_M slope joins it to the rigid board."""
     share = flexness(points[:, :2], fold_plan)
     in_zone = share > 0
     if not in_zone.any():
@@ -422,19 +434,37 @@ def thin(points, fold_plan, body_range):
     share = share[in_zone]
     z = points[in_zone, 2]
     out = points.copy()
-    out[in_zone, 2] = z + share * (squeeze(z, fold_plan, body_range) - z)
+    out[in_zone, 2] = z + share * (squeeze(z, fold_plan, body_range, kind) - z)
     return out
 
 
-def squeeze(z, fold_plan, body_range):
-    """Heights on the flex (`thin`): the board's top and above onto the flex's top, its
-    bottom and below onto the flex's bottom, anything between clamped into the flex."""
+COVERLAYS = {"top coverlay": 1, "bottom coverlay": -1}
+
+
+def squeeze(z, fold_plan, body_range, kind="board"):
+    """Heights on the flex (`thin`). The board's body goes onto the flex's core
+    (`Plan.core`) and what lies on its faces stays on them: the flex's own copper keeps its
+    height under the coverlay ("board"). Mask and silkscreen ("film") lie on the
+    coverlay's outside. A side's mask sheet ("top coverlay", "bottom coverlay") becomes
+    that coverlay: from the core's face out to the thin flex's face, its pad openings
+    kept. Anything inside the body is clamped into the thin flex."""
     z = np.asarray(z, dtype=np.float64)
     low, high = fold_plan.z_range
+    core_low, core_high = fold_plan.core or fold_plan.z_range
     body_low, body_high = body_range
+    side = COVERLAYS.get(kind)
+    if side is not None and (core_low - low if side < 0 else high - core_high) > 1e-9 and z.size:
+        inner, outer = (core_low, low) if side < 0 else (core_high, high)
+        span = float(z.max() - z.min())
+        if span < 1e-9:
+            return np.full(z.shape, outer)  # a sheet without thickness: the coverlay's face
+        share = (z - z.min()) / span if side > 0 else (z.max() - z) / span  # 0 inside, 1 outside
+        return inner + share * (outer - inner)
+    if kind != "board":  # films, and a coverlay with no room under it: on the outside
+        core_low, core_high = low, high
     squeezed = np.clip(z, low, high)
-    squeezed = np.where(z >= body_high - 1e-6, high + (z - body_high), squeezed)
-    return np.where(z <= body_low + 1e-6, low + (z - body_low), squeezed)
+    squeezed = np.where(z >= body_high - 1e-6, core_high + (z - body_high), squeezed)
+    return np.where(z <= body_low + 1e-6, core_low + (z - body_low), squeezed)
 
 
 def flexness(xy, fold_plan):

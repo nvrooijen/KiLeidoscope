@@ -11,6 +11,11 @@ without baking again. The flat originals hide while a flex board is shown; the c
 shaders read their flat positions (kls_flat).
 
 The copies are baked again after a live edit (`invalidate`), shortly after it settles.
+
+The fold is a tool of the picked board: its handles, its node group's name and what this
+module remembers belong to that board. A board left when another is picked keeps its fold
+(`park`): its copies hold their angles as fixed numbers, its parts stay where they fold to,
+and its node group takes the board's own name. Picked again, it folds live from there.
 """
 
 import math
@@ -24,9 +29,11 @@ from mathutils.bvhtree import BVHTree
 from . import boardprops, foldmath, materials, nodes, objects, poses
 from . import section as section_module
 from .objects import hide, lookup, owned_name, read_attribute, read_coordinates, role
-from .state import board, log
+from .state import board, boards, current, log, picked
 
 COLLECTION = "KLS folded"
+PARKED = "kls_parked_angles"  # on a parked board's folded collection: its handles' angles when it was left
+PARKED_GROUP = "kls_parked_group"  # and the name its fold's node group took then
 GRIPS = "KiLeidoscope bends"  # in the scene, not the board's collection: the handles are selectable
 GRIP_REACH_PX = 8  # a click this close to a handle's circle selects it
 GROUP = "KLS_Fold"
@@ -58,8 +65,32 @@ def foldable() -> bool:
     return plan is not None and bool(plan.bends)
 
 
+def region_frames():
+    """The board as it shows folded: (its plan, per region the 4x4 matrix folding it from its
+    flat place, root space), or None: shown flat, or no plan to fold by (a saved copy)."""
+    plan = _plan()
+    if plan is None:
+        return None
+    collection = _folded_collection()
+    if collection is not None and PARKED in collection:
+        handles = _parked_angles(plan)
+    elif current() is boards[picked()] and len(_grips()) >= len(plan.handles):
+        handles = [grip.rotation_euler.z for grip in _grips()]
+    else:
+        return None
+    if not handles:
+        return None
+    angles = foldmath.bend_angles(plan, handles)
+    if not any(abs(angle) > foldmath.MIN_ANGLE for angle in angles):
+        return None
+    return plan, [foldmath.region_matrix(index, angles, plan) for index in range(len(plan.regions))]
+
+
 def folded() -> bool:
     """A bend's handle is turned: the board shows folded, not where KiCad's flat frame puts it."""
+    collection = _folded_collection()
+    if collection is not None and PARKED in collection:  # parked: its handles as it was left
+        return any(abs(float(angle)) > foldmath.MIN_ANGLE for angle in collection[PARKED])
     plan = _plan()
     grips = _grips()
     if plan is None or not plan.bends or len(grips) < len(plan.handles):  # no handles yet: flat
@@ -70,9 +101,10 @@ def folded() -> bool:
 
 def set_progress(progress):
     """The panel's Fold slider: 0 the flat board, 1 every bend at KiCad's angle, the steps
-    one after another in between. It turns the bends' handles; they fold the board."""
+    one after another in between. It turns the bends' handles; they fold the board. A parked
+    board's handles are the picked board's now: it folds by its slider once picked again."""
     plan = _plan()
-    if plan is None:
+    if plan is None or _dormant():
         return
     if keyed():  # the animation's keys turn the handles: move along the timeline instead
         scene = bpy.context.scene
@@ -90,11 +122,16 @@ def _turn_grips(plan, progress):
 
 def refresh():
     """Show the board as its handles say: flat, or its folded copies at the handles' angles
-    (baked first when missing or out of date), with the parts and handles where they fold to."""
+    (baked first when missing or out of date), with the parts and handles where they fold to.
+    A parked board not picked only puts its parts back on its fold."""
+    if _dormant():
+        _refold_parked()
+        return
     plan = _plan()
     if plan is None or _state["busy"]:
         return
     _state["busy"] = True
+    turned = False
     try:
         if _state["keyed"] is not None and _state["keyed"] is not plan:  # keyed for a board that has changed since
             clear_animation(refold=False)
@@ -109,9 +146,13 @@ def refresh():
         _show_folded()  # thin flex, folded or not
         _place_parts(plan if folded else None, angles)
         _place_grips(plan, angles)
+        turned = handles != _state["angles"]
         _state["angles"] = handles
     finally:
         _state["busy"] = False
+    if turned:
+        from . import solder  # it imports this module
+        solder.boards_moved()  # another board's solder may rest on this one's pins or pads
 
 
 def _alive() -> bool:
@@ -127,7 +168,10 @@ def _plan_id(plan):
 
 
 def invalidate():
-    """The board changed (a live edit, a new flex report): bake again once edits settle."""
+    """The board changed (a live edit, a new flex report): bake again once edits settle. A
+    parked board's change folds in once it is picked again (it is baked then)."""
+    if _dormant():
+        return
     _baked["stale"] = True
     if bpy.app.timers.is_registered(_settled):
         bpy.app.timers.unregister(_settled)
@@ -138,22 +182,32 @@ def clear():
     """Remove the folded copies (before baking again, or flex mode gone)."""
     collection = _folded_collection()
     if collection is not None:
-        for obj in tuple(collection.objects):
-            mesh = obj.data
-            bpy.data.objects.remove(obj)
-            if mesh is not None and mesh.users == 0:
-                bpy.data.meshes.remove(mesh)
-        bpy.data.collections.remove(collection)
+        _remove_folded(collection)
     _restore_originals()
     _baked["plan"] = None
     board.fold_findings = []
 
 
+def _remove_folded(collection):
+    """The folded copies, their collection and a parked node group of theirs, gone."""
+    parked = collection.get(PARKED_GROUP)
+    for obj in tuple(collection.objects):
+        mesh = obj.data
+        bpy.data.objects.remove(obj)
+        if mesh is not None and mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+    bpy.data.collections.remove(collection)
+    group = bpy.data.node_groups.get(parked) if parked else None
+    if group is not None and group.users == 0:
+        bpy.data.node_groups.remove(group)
+
+
 def _settled():
     if _plan() is None:
-        clear()
-        _remove_grips()
-        _place_parts(None, None)
+        if not _kept_parked():
+            clear()
+            _remove_grips()
+            _place_parts(None, None)
     else:
         refresh()
     return None
@@ -201,7 +255,7 @@ def uninstall():
 
 def release():
     """The board as without the fold: no keys, copies or handles, its parts flat (the add-on
-    switched off, or another board picked: the fold works on the picked board)."""
+    switched off, the board removed)."""
     if bpy.app.timers.is_registered(_settled):
         bpy.app.timers.unregister(_settled)
     for step in (lambda: clear_animation(refold=False), clear, _remove_grips, lambda: _place_parts(None, None)):
@@ -210,6 +264,94 @@ def release():
         except (ReferenceError, RuntimeError, AttributeError):
             pass
     _forget()
+
+
+def park():
+    """Another board is picked (slots.pick): this one stays as it shows. The handles go to the
+    next board, so the folded copies hold their angles as fixed numbers in place of the drivers
+    that followed the handles; the parts stay where they fold to; the fold's node group takes
+    this board's own name, as the next board bakes one of its own. Picked again, its handles
+    start at these angles (`_ensure_grips`) and it folds live again. A parked board shows its
+    fold as it was left: an edit to it (a live change, a highlight) folds in once it is picked
+    again. Nothing baked: as `release`."""
+    if bpy.app.timers.is_registered(_settled):
+        bpy.app.timers.unregister(_settled)
+    collection = _folded_collection()
+    if _baked["plan"] is None and collection is not None and PARKED in collection:
+        _forget()  # parked before and not folded live since (a saved copy has no flex report to fold by)
+        return
+    try:
+        if _state["keyed"] is not None:
+            clear_animation()  # the keys turn the handles, which go: the board as its Fold slider says
+        collection = _folded_collection()
+        if _baked["plan"] is None or collection is None or not _alive():
+            release()
+            return
+        group = bpy.data.node_groups.get(GROUP)
+        handles = [grip.rotation_euler.z for grip in _grips()]
+        sockets = _angle_sockets(group)
+        for copy in collection.objects:
+            modifier = copy.modifiers.get("KLS Fold")
+            if modifier is None:
+                continue
+            for identifier, angle in zip(sockets, handles):
+                owner, path = _angle_input(modifier, identifier)
+                owner.driver_remove(path)
+                if path == "value":
+                    owner.value = angle
+                else:
+                    modifier[identifier] = angle
+        group.name = f"{GROUP} {board.collection.name}"
+        collection[PARKED] = [float(angle) for angle in handles]
+        collection[PARKED_GROUP] = group.name
+        _remove_grips()
+    except (ReferenceError, RuntimeError, AttributeError):  # its data gone already (a file loaded, undo)
+        pass
+    _forget()
+
+
+def drop_parked():
+    """A parked fold's copies and node group gone, the board's own objects and parts left as
+    they are (slots.remove: the board goes next)."""
+    collection = _folded_collection()
+    if collection is not None and PARKED in collection:
+        _remove_folded(collection)
+
+
+def _dormant() -> bool:
+    """The board the module works on now is parked and not picked: its fold stays as it was
+    left (a board not picked but never parked folds as the picked one does, in `using`)."""
+    if current() is boards[picked()]:
+        return False
+    collection = _folded_collection()
+    return collection is not None and PARKED in collection
+
+
+def _parked_angles(plan):
+    """The handles' angles this board was parked with, for `plan` as it is (or None)."""
+    collection = _folded_collection()
+    if collection is None or plan is None or collection.get("kls_plan_id") != _plan_id(plan):
+        return None
+    angles = collection.get(PARKED)
+    if angles is None or len(angles) != len(plan.handles):
+        return None
+    return [float(angle) for angle in angles]
+
+
+def _kept_parked() -> bool:
+    """A parked fold kept although there is no plan: flex mode is on for the board, but it has
+    no flex report to fold by (a saved copy, until its KiCad sends one): it stays as saved."""
+    collection = _folded_collection()
+    return (collection is not None and PARKED in collection and not board.flex
+            and bool(boardprops.get(bpy.context.scene, "kileido_flex", False)))
+
+
+def _refold_parked():
+    """A parked board's parts back on its fold (after `unfold_parts`)."""
+    plan = _plan()
+    handles = _parked_angles(plan)
+    if handles is not None:
+        _place_parts(plan, foldmath.bend_angles(plan, handles))
 
 
 @bpy.app.handlers.persistent
@@ -485,7 +627,7 @@ def _bake_object(original, plan, collection):
     if not len(mesh.vertices):
         bpy.data.meshes.remove(mesh)
         return False
-    flat = foldmath.thin(read_coordinates(mesh).astype(np.float64), plan, _baked["body"])
+    flat = foldmath.thin(read_coordinates(mesh).astype(np.float64), plan, _baked["body"], _squeeze_kind(original))
     mesh.vertices.foreach_set("co", flat.astype(np.float32).ravel())
     copy = _link(collection, bpy.data.node_groups.get(GROUP), _tagged(mesh, flat, plan),
                  f"KLS folded {original.name.removeprefix('KLS ')}", original.name)
@@ -495,9 +637,23 @@ def _bake_object(original, plan, collection):
     return True
 
 
+def _squeeze_kind(original):
+    """How the thin flex takes an object's heights (foldmath.squeeze): a mask is the
+    coverlay, other overlays lie outside it, the rest is board and copper."""
+    layer = original.get("kls_cosmetic_layer")
+    if layer in ("F.Mask", "B.Mask"):
+        return "top coverlay" if layer == "F.Mask" else "bottom coverlay"
+    if layer or role(original.name).startswith("KLS overlay"):
+        return "film"
+    return "board"
+
+
 def refresh_highlights():
     """KiCad's selection changed (highlight.refresh): the highlight copies and the zones that
-    switched material are baked again on their own; the rest of the copy stays."""
+    switched material are baked again on their own; the rest of the copy stays. A parked
+    board's follow once it is picked again."""
+    if _dormant():
+        return
     plan, collection = _baked["plan"], _folded_collection()
     if plan is None or collection is None or _state["busy"]:
         return
@@ -587,7 +743,8 @@ def section(rects, line):
             board_s.append((a, b))
             if color in section_module.WOVEN or color in (section_module.POLYIMIDE, section_module.IMS_DIELECTRIC):
                 continue  # laminate: the flex is polyimide all through
-            low, high = foldmath.squeeze([z0, z1], plan, _baked["body"])
+            low, high = foldmath.squeeze([z0, z1], plan, _baked["body"],
+                                         "board" if color in section_module.METALS else "film")
             if high - low > 1e-9:
                 metal.append((a, b, float(low), float(high), color))
     out += _flex_stack(section_module.merge(board_s), metal, plan.z_range)
@@ -859,7 +1016,8 @@ def follow_layers():
 def _follow_layer_eyes(collection):
     for obj in tuple(collection.objects):
         original = lookup(obj.get("kls_folded_from", ""))
-        hidden = bool(original is not None and original.get("kls_layer_hidden"))  # its row's eye
+        # its row's eye, or the original hidden on its own (reflowed solder switched off)
+        hidden = bool(original is not None and (original.get("kls_layer_hidden") or original.hide_get()))
         if obj.hide_get() != hidden:
             hide(obj, hidden)
             obj.hide_render = hidden
@@ -874,11 +1032,15 @@ def _restore_originals():
             obj.hide_viewport = obj.hide_render = False
 
 
+def _angle_sockets(group):
+    """The identifiers of the fold group's "Angle n" inputs, handle by handle."""
+    return [item.identifier for item in group.interface.items_tree
+            if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name.startswith("Angle")]
+
+
 def _drive(modifier, group):
     """Each "Angle n" input follows bend n's handle: its turn about its own z axis."""
-    sockets = [item.identifier for item in group.interface.items_tree
-               if item.item_type == "SOCKET" and item.in_out == "INPUT" and item.name.startswith("Angle")]
-    for identifier, grip in zip(sockets, _grips()):
+    for identifier, grip in zip(_angle_sockets(group), _grips()):
         owner, path = _angle_input(modifier, identifier)
         driver = owner.driver_add(path).driver
         driver.type = "AVERAGE"  # no Python expression: works without auto-run scripts
@@ -949,14 +1111,19 @@ def _place_parts(plan, angles):
 
 def unfold_parts():
     """Every folded part back on its flat place (until the next `refresh`): for what places
-    things relative to them, such as models binding to their footprints."""
-    if not _state["busy"]:
-        _place_parts(None, None)
+    things relative to them, such as models binding to their footprints. A parked board with
+    no plan to fold them back by (a saved copy) keeps them where they are."""
+    if _state["busy"] or (_plan() is None and _folded_collection() is not None
+                          and PARKED in _folded_collection()):
+        return
+    _place_parts(None, None)
 
 
 def refold_parts():
     """After `unfold_parts`: the parts folded again, if the board is shown folded."""
-    if _baked["plan"] is not None:
+    if _dormant():
+        _refold_parked()
+    elif _baked["plan"] is not None:
         refresh()
 
 
@@ -993,7 +1160,8 @@ def _grips():
 
 def _ensure_grips(plan):
     """One handle per bend: a circle round the bend's chord, turning about it (its z axis)
-    folds the bend. It hangs from a frame placed where the bend lies on the folded board."""
+    folds the bend. It hangs from a frame placed where the bend lies on the folded board. A
+    board parked folded gets its handles back at the angles it was left with."""
     grips = _grips()
     if len(grips) == len(plan.handles) and all(grip.get("kls_bend_id") == _bend_id(plan, k)
                                                for k, grip in enumerate(grips)):
@@ -1017,7 +1185,13 @@ def _ensure_grips(plan):
         for obj in (frame, grip):
             collection.objects.link(obj)
         objects.adopt(frame)  # placed in the board root's space
-    _place_grips(plan, [0.0] * len(plan.bends))
+    parked = _parked_angles(plan)
+    if parked is None:
+        _place_grips(plan, [0.0] * len(plan.bends))
+        return
+    for grip, angle in zip(_grips(), parked):
+        grip.rotation_euler.z = angle
+    _place_grips(plan, foldmath.bend_angles(plan, parked))
 
 
 def _bend_id(plan, index):

@@ -130,6 +130,32 @@ def test_the_flex_is_thin_and_ramps_down_from_the_rigid_board():
     assert thinned[7] == pytest.approx(high)  # the flex's own board edge is thin too
 
 
+def test_a_flex_of_outer_copper_keeps_it_under_the_coverlay():
+    """A flex-only board (its copper F.Cu and B.Cu): the body is the polyimide between the
+    copper, the copper keeps its height on it, each mask becomes that side's coverlay, and
+    silkscreen lies outside the coverlay."""
+    heights, thickness = {"F.Cu": 86e-6, "B.Cu": 0.0}, {"F.Cu": 18e-6, "B.Cu": 18e-6}
+    span = foldmath.flex_span(["F.Cu", "B.Cu"], heights, thickness)
+    assert span == pytest.approx((0.0, 86e-6))
+    core = foldmath.flex_core(["F.Cu", "B.Cu"], span, 50e-6, thickness)
+    assert core == pytest.approx((18e-6, 68e-6))
+    plan, _ = make_plan(*bend(42, "90° R2"))
+    plan = plan._replace(z_range=(-50e-6, 136e-6), core=core, z_mid=43e-6)
+    body = (20e-6, 66e-6)  # as drawn: the laminate between the copper sheets
+
+    def squeeze(z, kind="board"):
+        return foldmath.squeeze(np.array(z), plan, body, kind)
+
+    assert squeeze([20e-6, 66e-6]) == pytest.approx([18e-6, 68e-6])  # the body onto the core
+    assert squeeze([0.0, 18e-6, 68e-6, 86e-6]) == pytest.approx([-2e-6, 16e-6, 70e-6, 88e-6])
+    assert squeeze([8e-6, 14e-6], "bottom coverlay") == pytest.approx([-50e-6, 18e-6])
+    assert squeeze([72e-6, 78e-6], "top coverlay") == pytest.approx([68e-6, 136e-6])
+    assert squeeze([5e-6, 5e-6], "bottom coverlay") == pytest.approx([-50e-6, -50e-6])  # no thickness
+    assert squeeze([-30e-6], "film") == pytest.approx([-100e-6])
+    inner = foldmath.flex_core(["In1.Cu", "In2.Cu"], (0.614e-3, 0.7e-3), 50e-6, THICKNESS)
+    assert inner == pytest.approx((0.614e-3 - 50e-6, 0.7e-3 + 50e-6))  # inner flex: the body is all of it
+
+
 def test_cut_planes_cross_each_strip_and_line_the_transitions():
     plan, _ = make_plan(*bend(42, "90° R2"))
     planes = foldmath.cut_planes(plan)

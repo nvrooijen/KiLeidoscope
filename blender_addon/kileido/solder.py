@@ -22,7 +22,13 @@ share one solder.
 
 A plated hole with a pin in it (anywhere in it) gets a through-hole joint from the board instead (no paste):
 the barrel filled, a concave fillet up the pin on the solder side, a thinner one on the
-part's side (`build_through_hole`).
+part's side (`build_through_hole`). Holes that run into each other (an L-shaped shell slot)
+and legs of any shape get one joint from the real outlines of the holes, pads and leg.
+
+Other boards shown count as well (`_foreign`): a pin of another board's part in a hole here
+gets its through-hole joint (an optic's header pins through a flex), and another board's pads
+over an aperture here are metal like a lead's (a flex's end pads lying on lands: the solder
+fills the gap under them and climbs their edges), as they show, folded or flat.
 
 What counts as metal, best first:
 - a library part's object marked `kls_role` "contacts" (any other role: none of it);
@@ -42,13 +48,15 @@ import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import delaunay_2d_cdt
+from mathutils.kdtree import KDTree
 
-from . import components, fold, models, palette, poses, transform
+from . import components, fold, foldmath, models, palette, poses, transform
 from .objects import owned_name, owned_object, read_attribute, set_visible
 from .placement import stencil_thickness
 from .state import board, boards, each_loaded, using
 
 CONTACTS = "contacts"  # a parts pack's terminations and leads (kls_role)
+SUBSTRATE = "substrate"  # what a chip part is built on (kls_role): neither metal nor body to the solder
 WIRE_FOOTPRINT = "kls_wire_fp_id"  # on a wire's objects (wires.py): its footprint; its conductor is a pin
 WIRE_KEY = "kls_wire_key"  # what a wire's mesh was built from (wires.py)
 WIRE_FLAT = "kls_wire_flat"  # on a flat wire's objects (wires.py): its SMD pad takes a hand-soldered joint
@@ -95,7 +103,6 @@ SETTLE_S = 0.4  # after a change, before the solder is built again
 NAME = "KLS {layer} solder reflowed"
 THT_NAME = "KLS THT solder reflowed"
 THT_ANGLES = 48  # profiles around a through-hole joint
-THT_JOINED_ANGLES = 288  # and around one that takes in other holes: its films reach far over their pads
 THT_STEPS = 10  # points along each of its fillets
 SOLDER_SIDE_CLIMB = 0.9  # up the pin, as a share of the annular ring's width: a concave fillet
 PART_SIDE_CLIMB = 0.35  # through the barrel to the part's side: a thinner one
@@ -115,6 +122,9 @@ WET_FILM_M = 15e-6  # solder on a through-hole pad's corners, past the round fil
 
 THT = "THT"  # the through-hole joints' entry in `_s().sides`
 MIN_FILLET_M = 0.05e-3  # a through-hole fillet starts at least this far out from the pin
+COVER_M = 2 * WET_FILM_M  # a leg out of a face by less than this: the solder runs over its end (`_shaped`)
+ROWS = 8  # rows of points round a leg across the narrowest of a shaped joint's fillets
+MIN_ROW_M, MAX_ROW_M = 15e-6, 50e-6  # those rows this far apart, at least and at most
 
 # Keyed by Blender pointers (and names): `forget` drops them whenever Blender may have
 # freed and reused those addresses (a file loaded, an undo, new model meshes imported).
@@ -123,6 +133,8 @@ _trees = {}  # (mesh pointer and name, sizes, metal faces) -> (BVHTree of a mode
 _waiting = set()  # boards (slots) whose build the `_settled` timer runs
 _seen_along = {}  # (a piece's triangles, piece, up) -> them seen along `up` (`_local_top`)
 _faces = {}  # a model part's mesh, sizes and materials -> its faces that are not metal, or None
+_now = {"building": False}  # a board's solder is being built (`refresh`): its parts unfold and fold back
+PADS_SIDE = "pads"  # a `_parts` entry's side for another board's pads: metal over apertures, never a pin
 
 
 class _Builds:
@@ -196,6 +208,30 @@ def flush(now=True):
                 refresh()
 
 
+def boards_moved():
+    """A board moved, folded, or was shown or hidden: what another board's solder rests on
+    (its pins in holes there, its pads over apertures there: `_foreign`) may have moved, so
+    every board's solder is built again once changes settle; each build redoes only the
+    apertures and holes that a changed part's box reaches. Not from inside a build (its parts
+    unfold and fold back meanwhile). In background mode it is only marked: a script builds it
+    with `flush`."""
+    if _now["building"] or not reflowed():
+        return
+    loaded = [slot for slot, state in boards.items() if state.loaded and state.collection is not None]
+    if len(loaded) < 2:
+        return
+    due = time.monotonic() + SETTLE_S
+    for slot in loaded:
+        with using(slot):
+            _s().due = due
+    if bpy.app.background:
+        return
+    _waiting.update(loaded)
+    if bpy.app.timers.is_registered(_settled):
+        bpy.app.timers.unregister(_settled)
+    bpy.app.timers.register(_settled, first_interval=SETTLE_S)
+
+
 def _settled():
     waiting = sorted(_waiting)
     _waiting.clear()
@@ -253,6 +289,14 @@ def refresh():
     _s().due = None
     if board.collection is None:
         return
+    building, _now["building"] = _now["building"], True
+    try:
+        _refresh()
+    finally:
+        _now["building"] = building
+
+
+def _refresh():
     show = reflowed()
     with _flat(show):
         # one pass over the board's objects for all three: a name lookup in a big board's
@@ -267,20 +311,30 @@ def refresh():
             obj["kls_reflowed_side"] = paste["kls_paste_side"]
             if show:
                 _build(paste, obj, parts)
-            set_visible(obj, show)
+            _set_shown(obj, show)
+        solid = [part for part in parts if part[8] != PADS_SIDE]  # another board's pads: no pin
         obj = named.get(owned_name(THT_NAME)) or (owned_object(THT_NAME) if show else None)
         if obj is not None:
             obj["kls_reflowed_side"] = THT
             if show:
-                _build_through_hole(obj, parts, named)
-            set_visible(obj, show)
+                _build_through_hole(obj, solid, named)
+            _set_shown(obj, show)
         flat = show and any(item.get(WIRE_FLAT) for item in named.values())
         obj = named.get(owned_name(HAND_NAME)) or (owned_object(HAND_NAME) if flat else None)
         if obj is not None:
             obj["kls_reflowed_side"] = HAND
             if show:
-                _build_hand(obj, parts, named)
-            set_visible(obj, show)
+                _build_hand(obj, solid, named)
+            _set_shown(obj, show)
+        fold.follow_layers()  # a folded board's copies of the solder show as their originals
+
+
+def _set_shown(obj, show):
+    """A solder object shown or not. On a board shown folded its flat original stays hidden
+    behind its folded copy (fold._show_folded), which follows it (fold.follow_layers)."""
+    set_visible(obj, show)
+    if obj.get("kls_hidden_by_fold"):
+        obj.hide_render = True
 
 
 @contextlib.contextmanager
@@ -619,9 +673,11 @@ def _shape(obj):
 
 def _body_faces(obj):
     """One model part's faces that are not metal, in its mesh's own coordinates: (vertices,
-    triangles), or None. A parts pack's case is all body, its contacts none."""
+    triangles), or None. A parts pack's case is all body, its contacts none, and its
+    substrate none either: what a chip part is built on fills its end caps' wrap (bottom
+    band, end face, top band), and the solder climbs the end face past it to the top band."""
     role = obj.get("kls_role")
-    if role == CONTACTS:
+    if role in (CONTACTS, SUBSTRATE):
         return None
     shape = _shape(obj)
     if shape is None:
@@ -728,6 +784,7 @@ def _parts(objects=None):
         _s().known[pointer] = (now, part, box)
         if part is not None:
             found.append((footprint_id, part))
+    _foreign(world_to_root, found, changed, seen, members)
     for pointer in [pointer for pointer in _s().known if pointer not in seen]:
         gone = _s().known.pop(pointer)[2]
         if gone is not None:
@@ -759,6 +816,167 @@ def _parts(objects=None):
         view = None if body is None or body.empty else _BodyView(body, part[1])
         parts.append((*part[:5], (*part[5][:2], body.shape if body is not None else 0), part[6], view, part[8]))
     return parts
+
+
+def _foreign(world_to_root, found, changed, seen, members):
+    """Other shown boards' metal as `_parts` entries, in this board's root space (on its flat
+    place where it shows folded: `_unfolding`): their model parts (a pin of another board
+    through a hole here: an optic's header pins through a flex), and their pads as they show,
+    folded or flat (a flex's end pads lying on lands here). Each looked at again only when it
+    changed (moved, folded, shown or hidden), as this board's own parts are; into `found`,
+    `changed`, `seen` and `members` (`_parts`), their footprints keyed by slot."""
+    here = board.slot
+    others = [slot for slot, state in boards.items()
+              if slot != here and state.loaded and not state.hidden and state.collection is not None]
+    if not others:
+        return
+    builds = _s()
+    into = np.array(world_to_root, dtype=np.float64)
+    back = _unfolding()
+    middle = _middle()
+    for slot in others:
+        with using(slot):
+            bound = {name for names in board.model_objects_by_fp.values() for name in names}
+            pads = {owned_name(f"KLS {layer} pads") for layer in ("F.Cu", "B.Cu")}
+            for obj in tuple(board.collection.all_objects):
+                if obj.type == "MESH" and (obj.name in pads or obj.get("kls_folded_from") in pads):
+                    _foreign_pads(obj, slot, into, back, builds, found, changed, seen)
+                    continue
+                footprint_id = obj.get("kls_model_fp_id")
+                if footprint_id is None or obj.type not in SHAPED:
+                    continue
+                pointer = (obj.as_pointer(), obj.name)
+                seen.add(pointer)
+                frame = obj.parent
+                if frame is None or frame.get("kls_footprint") != 1:
+                    frame = components.find(components.FRAME, footprint_id)
+                matrix = into @ np.array(obj.matrix_world, dtype=np.float64)
+                visible = (obj.name in bound and obj.get("kls_role") != "field" and models.model_is_visible(frame, obj)
+                           and abs(np.linalg.det(matrix[:3, :3])) > 1e-30)
+                corners = np.array([tuple(corner) for corner in obj.bound_box], dtype=np.float64)
+                if visible and back is not None:
+                    matrix = back((corners @ matrix[:3, :3].T + matrix[:3, 3]).mean(axis=0)) @ matrix
+                key = f"{slot}:{footprint_id}"
+                now = (visible, obj.data.as_pointer(), matrix.tobytes(),
+                       tuple(item.material.as_pointer() if item.material else 0 for item in obj.material_slots),
+                       obj.get("kls_role"), slot)
+                if visible:
+                    members.setdefault(key, []).append((now, obj, matrix))
+                known = builds.known.get(pointer)
+                if known is not None and known[0] == now:
+                    if known[1] is not None:
+                        found.append((key, known[1]))
+                    continue
+                part = box = None
+                if visible:
+                    world = corners @ matrix[:3, :3].T + matrix[:3, 3]
+                    box = (world.min(axis=0), world.max(axis=0))
+                    tree, pieces, tree_key = _metal_tree(obj)
+                    if tree is not None:
+                        side = "bottom" if 0.5 * (box[0][2] + box[1][2]) < middle else "top"  # as it stands here
+                        part = (tree, matrix, np.linalg.inv(matrix), box[0], box[1],
+                                (tree_key, matrix.round(9).tobytes()), pieces, None, side)
+                changed.extend(entry for entry in (known[2] if known else None, box) if entry is not None)
+                builds.known[pointer] = (now, part, box)
+                if part is not None:
+                    found.append((key, part))
+
+
+def _foreign_pads(obj, slot, into, back, builds, found, changed, seen):
+    """Another board's pads object (or its folded copy) as one `_parts` entry: every face
+    metal, in this board's root space, no body; looked at again when what it shows changed."""
+    pointer = (obj.as_pointer(), obj.name)
+    seen.add(pointer)
+    co = corners = None
+    if obj.visible_get():
+        arrays = _evaluated_arrays(obj)
+        if arrays is not None and len(arrays[1]):
+            co, corners = arrays
+            matrix = into @ np.array(obj.matrix_world, dtype=np.float64)
+            co = co @ matrix[:3, :3].T + matrix[:3, 3]
+            if back is not None:
+                co = _unfold_pieces(co, corners, back)
+    signature = hash(co.round(9).tobytes() + corners.tobytes()) if co is not None else None
+    now = (signature, slot)
+    known = builds.known.get(pointer)
+    key = f"{slot}:pads"
+    if known is not None and known[0] == now:
+        if known[1] is not None:
+            found.append((key, known[1]))
+        return
+    part = box = None
+    if signature is not None:
+        box = (co.min(axis=0), co.max(axis=0))
+        eye = np.eye(4)
+        tree = BVHTree.FromPolygons(co.tolist(), corners.tolist(), all_triangles=True)
+        part = (tree, eye, eye, box[0], box[1],
+                ((pointer[0], pointer[1], signature, len(corners), (True,), False), eye.round(9).tobytes()),
+                _pieces(co, corners), None, PADS_SIDE)
+    changed.extend(entry for entry in (known[2] if known else None, box) if entry is not None)
+    builds.known[pointer] = (now, part, box)
+    if part is not None:
+        found.append((key, part))
+
+
+def _evaluated_arrays(obj):
+    """An object's geometry as Blender shows it, its modifiers applied (a board's pads drawn
+    by Geometry Nodes, a fold's copy folded): (vertices (n, 3) in its own coordinates,
+    triangles' corners (k, 3)), or None."""
+    evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    try:
+        mesh = evaluated.to_mesh()
+    except RuntimeError:  # no geometry to make a mesh of
+        return None
+    try:
+        if mesh is None or not len(mesh.vertices):
+            return None
+        co, corners, _ = _mesh_arrays(mesh)
+        return co, corners
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _middle():
+    """Halfway through the board, in its root space."""
+    return 0.5 * (transform.copper_z("F.Cu", "drills", board.heights) +
+                  transform.copper_z("B.Cu", "drills", board.heights))
+
+
+def _unfolding():
+    """This board shown folded: a function giving, for a point in its root space where
+    something of another board stands, the 4x4 matrix from the folded board back to its flat
+    place (where its solder is built, `_flat`): the inverse of the fold of the region the point
+    lies over, of those, the one that brings it nearest the board. None while the board shows
+    flat, or without a fold plan to go by (a saved copy: as it shows)."""
+    frames = fold.region_frames()
+    if frames is None:
+        return None
+    plan, matrices = frames
+    inverses = [np.linalg.inv(matrix) for matrix in matrices]
+    middle = _middle()
+
+    def back(point):
+        best, nearest = np.eye(4), np.inf
+        for index, inverse in enumerate(inverses):
+            flat = inverse[:3, :3] @ point + inverse[:3, 3]
+            if foldmath.regions_of(flat[None, :2], plan.regions)[0] == index and abs(flat[2] - middle) < nearest:
+                best, nearest = inverse, abs(flat[2] - middle)
+        return best
+    return back
+
+
+def _unfold_pieces(co, corners, back):
+    """Another board's pads (`co`, root space) brought to this board's flat place piece by
+    piece (`_unfolding`): each pad by the region it lies over."""
+    pieces = _pieces(co, corners)
+    owner = np.full(len(co), -1, dtype=np.int64)
+    owner[corners.ravel()] = np.repeat(pieces.face, 3)
+    flat = co.copy()
+    for index in range(len(pieces.low)):
+        mask = owner == index
+        matrix = back(0.5 * (pieces.low[index] + pieces.high[index]))
+        flat[mask] = co[mask] @ matrix[:3, :3].T + matrix[:3, 3]
+    return flat
 
 
 def _moved(consumer):
@@ -1333,10 +1551,13 @@ def _build_through_hole(obj, parts, named):
     """Each plated hole with a part's pin in it, from the board: solder filling the barrel
     between pin and wall, a concave fillet up the pin on the solder side and a thinner one on
     the part's side (wave or hand soldering wicks it through). Into `obj`, in board
-    coordinates. A hole without a pin (no part, no model, a mounting hole) stays open,
-    unless it runs into one with a pin, whose joint fills it too (`_join_slots`). As
-    for the apertures (`_build`), an edit builds only the holes it changed or reached.
-    `named`: the board's objects by name."""
+    coordinates. A pin alone in its hole that rays from its middle can follow (round, a
+    blade, a snap-in leg): `_hole`. Holes that run into each other (a connector's L-shaped
+    shell slot, `_clusters`), and a leg `_hole` cannot follow (L-shaped, off the middle, a
+    stamped shell's leg whatever its model calls it): one joint from the real outlines of
+    the holes, their pads and the leg, `_shaped`. A hole without a pin (no part, no model, a
+    mounting hole) stays open. As for the apertures (`_build`), an edit builds only the
+    holes it changed or reached. `named`: the board's objects by name."""
     started = time.perf_counter()
     obj.location = (0.0, 0.0, 0.0)
     obj.rotation_euler = (0.0, 0.0, 0.0)
@@ -1349,45 +1570,40 @@ def _build_through_hole(obj, parts, named):
     moved = _moved(THT)
     if last is not None and last["settings"] != (z_top, z_bottom):
         last = None
-    entries = {}
-    slots = {}  # pad id -> (its drill, centre, pad rings, own parts), every plated hole (`_join_slots`)
-    revisited = 0
-    owned = {}  # footprint -> its model parts, every face (`_own_parts`)
+    slots = {}  # pad id -> (drill, centre, pad rings, its footprint: a numbered pad's, else None)
     for drill in named.values():
         if not (drill.get("kls_drill") and drill.get("kls_plated") and drill.get("kls_drill_size")
                 and len(drill.data.vertices)):
             continue
         pad_id = drill.get("kls_id")
-        centre = np.array(drill.location[:2], dtype=np.float64)
-        size = tuple(drill["kls_drill_size"])
-        rings = (top.get(pad_id), bottom.get(pad_id))
         # a numbered pad's footprint: its model has a pin in the hole (an older bridge: not known)
         owner = drill.get("kls_fp_id") if drill.get("kls_pad_number") else None
-        slots[pad_id] = (drill, centre, rings, (lambda owner=owner: _own_parts(owner, named, owned)) if owner else None)
-        shape = (centre.tobytes(), size, bool(drill.get("kls_drill_oval", False)), round(drill.rotation_euler.z, 9),
-                 owner, *(b"" if ring is None else ring.tobytes() for ring in rings))
-        half = 0.5 * max(size)
-        low = np.array((centre[0] - half, centre[1] - half, z_bottom - PIN_REACH_M))
-        high = np.array((centre[0] + half, centre[1] + half, z_top + PIN_REACH_M))
-        entry = last["entries"].get(pad_id) if last is not None else None
-        if entry is not None and entry["shape"] == shape and not _reached(entry["low"][None], entry["high"][None], moved)[0]:
-            entries[pad_id] = entry
+        slots[pad_id] = (drill, np.array(drill.location[:2], dtype=np.float64), (top.get(pad_id), bottom.get(pad_id)),
+                         owner)
+    entries = {}
+    revisited = 0
+    owned, metal = {}, {}  # per footprint, for this build: its model's parts (`_own_parts`, `_model_metal`)
+    for group in _clusters(slots):
+        members = [slots[pad_id] for pad_id in group]
+        shape = tuple(_slot_shape(*member) for member in members)
+        boxes = np.array([_slot_box(member[0], member[1], z_top, z_bottom) for member in members])
+        low, high = boxes[:, 0].min(axis=0), boxes[:, 1].max(axis=0)
+        entry = last["entries"].get(group[0]) if last is not None else None
+        if entry is not None and entry["shape"] == shape and not _reached(low[None], high[None], moved)[0]:
+            entries[group[0]] = entry
             continue
         revisited += 1
-        joint = _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, slots[pad_id][3])
-        entries[pad_id] = {"shape": shape, "low": low, "high": high, "kept": joint,
-                           "vertices": None if joint is None else joint[0],
-                           "in_pin": None if joint is None else joint[3]}
-    joins = _join_slots(entries, slots)
-    for pad_id, entry in list(entries.items()):
-        joined = joins.get(pad_id, ())
-        if entry["kept"] is None or entry.get("joined", ()) == joined:
-            continue  # no joint, or as built last time
-        drill, centre, rings, own = slots[pad_id]
-        joint = _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own,
-                      [slots[other][:3] for other in joined])
-        entries[pad_id] = {**entries[pad_id], "kept": joint, "vertices": None if joint is None else joint[0],
-                           "in_pin": None if joint is None else joint[3], "joined": joined}
+        owner = next((member[3] for member in members if member[3]), None)
+        joint = None
+        if len(members) == 1:
+            drill, centre, rings, _ = members[0]
+            joint = _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs,
+                          (lambda owner=owner: _own_parts(owner, named, owned)) if owner else None)
+        if joint is None and owner:
+            joint = _shaped(members, z_top, z_bottom, _model_metal(owner, named, metal))
+        entries[group[0]] = {"shape": shape, "low": low, "high": high, "kept": joint,
+                             "vertices": None if joint is None else joint[0],
+                             "in_pin": None if joint is None else joint[3]}
     layout = _place(obj.data, last, entries)
     _s().sides[THT] = {"settings": (z_top, z_bottom), "entries": entries, "generation": _s().generation, **layout}
     _use_solder_material(obj)
@@ -1396,54 +1612,50 @@ def _build_through_hole(obj, parts, named):
           rewritten=layout["rewritten"])
 
 
-def _join_slots(entries, slots):
-    """Plated holes with no pin of their own that run into one with a pin (a connector's
-    L-shaped shell slot: two overlapping slots, the leg's blade in one, a stub in the other):
-    {pinned hole's pad id: the pinless ones it takes in}. Its joint fills them too, one
-    solder body over all their pads (`_hole`'s `joined`); each pinless hole joins the first
-    pinned one it meets. `slots`: pad id -> (drill, centre, pad rings, own parts)."""
-    pinned = [pad_id for pad_id, entry in entries.items() if entry["kept"] is not None]
-    if not pinned:
-        return {}
-    cores = {pad_id: _core(slot[0]) for pad_id, slot in slots.items()}
-    joins = {}
-    for pad_id, entry in entries.items():
-        if entry["kept"] is not None:
-            continue
-        start, end, radius = cores[pad_id]
-        host = next((other for other in pinned
-                     if _segment_gap(start, end, *cores[other][:2]) < radius + cores[other][2] - NUDGE_M), None)
-        if host is not None:
-            joins.setdefault(host, []).append(pad_id)
-    return {host: tuple(sorted(joined)) for host, joined in joins.items()}
+def _slot_shape(drill, centre, rings, owner):
+    """What a plated hole's joint is built from, to tell whether it changed."""
+    return (centre.tobytes(), tuple(drill["kls_drill_size"]), bool(drill.get("kls_drill_oval", False)),
+            round(drill.rotation_euler.z, 9), owner, *(b"" if ring is None else ring.tobytes() for ring in rings))
 
 
-def _union_reach(centre, rings, unit):
-    """How far from `centre` along each direction `unit` the union of `rings` (overlapping
-    pads) reaches: where the ray first leaves them all (inf: it starts outside them)."""
-    if len(rings) <= 1:
-        return _radial(centre, rings[0] if rings else None, unit)
-    found = []
-    for ring in rings:
-        a = ring - centre
-        side = np.roll(ring, -1, axis=0) - ring
-        cross = unit[:, 0:1] * side[None, :, 1] - unit[:, 1:2] * side[None, :, 0]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            t = (a[None, :, 0] * side[None, :, 1] - a[None, :, 1] * side[None, :, 0]) / cross
-            s = (a[None, :, 0] * unit[:, 1:2] - a[None, :, 1] * unit[:, 0:1]) / cross
-        found.append(np.where((np.abs(cross) > 1e-30) & (t > 0) & (s >= 0) & (s <= 1), t, np.inf))
-    found = np.sort(np.concatenate(found, axis=1), axis=1)
-    reach = np.full(len(unit), np.inf)
-    open_ = np.ones(len(unit), bool)
-    for t in found.T:  # each ray's crossings in turn, until it is out of every pad
-        live = open_ & np.isfinite(t)
-        if not live.any():
-            break
-        probe = centre + np.where(live, t + NUDGE_M, 0.0)[:, None] * unit
-        out = live & ~np.any([_in_ring(probe, ring) for ring in rings], axis=0)
-        reach[out] = t[out]
-        open_ &= ~out
-    return reach
+def _slot_box(drill, centre, z_top, z_bottom):
+    """The box (low, high) round a plated hole where a part's change reaches its joint."""
+    half = 0.5 * max(drill["kls_drill_size"])
+    return ((centre[0] - half, centre[1] - half, z_bottom - PIN_REACH_M),
+            (centre[0] + half, centre[1] + half, z_top + PIN_REACH_M))
+
+
+def _clusters(slots):
+    """The plated holes (`slots`: pad id -> its drill first), those that run into each other
+    together (a connector's L-shaped shell slot: two overlapping slots, one leg in both):
+    tuples of pad ids in order, a hole alone in one of its own."""
+    ids = sorted(slots)
+    cores = [_core(slots[pad_id][0]) for pad_id in ids]
+    parent = list(range(len(ids)))
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    if ids:
+        ends = np.array([(*start, *end) for start, end, _ in cores])
+        radii = np.array([radius for *_, radius in cores])
+        low = np.minimum(ends[:, :2], ends[:, 2:]) - radii[:, None]
+        high = np.maximum(ends[:, :2], ends[:, 2:]) + radii[:, None]
+        order = np.argsort(low[:, 0])
+        for at, one in enumerate(order):  # along x, the boxes that meet; of those, the holes that do
+            for other in order[at + 1:]:
+                if low[other, 0] > high[one, 0]:
+                    break
+                if (low[other, 1] <= high[one, 1] and high[other, 1] >= low[one, 1] and
+                        _segment_gap(*cores[one][:2], *cores[other][:2]) < radii[one] + radii[other] - NUDGE_M):
+                    parent[root(one)] = root(other)
+    groups = {}
+    for index, pad_id in enumerate(ids):
+        groups.setdefault(root(index), []).append(pad_id)
+    return [tuple(group) for group in groups.values()]
 
 
 def _in_ring(points, ring):
@@ -1455,6 +1667,14 @@ def _in_ring(points, ring):
     with np.errstate(divide="ignore", invalid="ignore"):
         crosses = ((y0 > y) != (y1 > y)) & (x < (x1 - x0) * (y - y0) / (y1 - y0) + x0)
     return crosses.sum(axis=1) % 2 == 1
+
+
+def _in_any(points, rings):
+    """Per point, inside any of the closed `rings` (overlapping pads or drills: their union)."""
+    inside = np.zeros(len(points), bool)
+    for ring in rings:
+        inside |= _in_ring(points, ring)
+    return inside
 
 
 def _core(drill):
@@ -1483,18 +1703,14 @@ def _segment_gap(a, b, c, d):
     return min(to_segment(a, c, d), to_segment(b, c, d), to_segment(c, a, b), to_segment(d, a, b))
 
 
-def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None, joined=()):
-    """One plated hole's joint (vertices, triangles, smooth flags), or None without a pin.
-    `own`: for a numbered pad, what gives its own model parts, every face (`_own_parts`),
-    looked at where no metal is found. `joined`: pinless holes running into this one, each
-    (drill, centre, pad rings) (`_join_slots`): the joint fills them too, its barrel's wall
-    round all the drills and its films over all the pads, one solder body."""
-    angles = np.linspace(0.0, 2 * np.pi, THT_JOINED_ANGLES if joined else THT_ANGLES, endpoint=False)
+def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None):
+    """One plated hole's joint (vertices, triangles, smooth flags, in pin), or None without a
+    pin rays from its middle can follow. `own`: for a numbered pad, what gives its own model
+    parts, every face (`_own_parts`), looked at where no metal is found."""
+    angles = np.linspace(0.0, 2 * np.pi, THT_ANGLES, endpoint=False)
     unit = np.column_stack((np.cos(angles), np.sin(angles)))
     outline = _drill_outline(centre, *drill["kls_drill_size"], drill.rotation_euler.z,
                              drill.get("kls_drill_oval", False))
-    outlines =[outline, *(_drill_outline(at, *other["kls_drill_size"], other.rotation_euler.z,
-                                          other.get("kls_drill_oval", False)) for other, at, _ in joined)]
     half = 0.5 * max(drill["kls_drill_size"])
     # The pin at mid-board, else just inside either face (a pin ending inside the board)
     for mid in (0.5 * (z_top + z_bottom), z_top - FACE_PROBE_M, z_bottom + FACE_PROBE_M):
@@ -1520,9 +1736,6 @@ def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None, j
         else:
             centres[face], walls[face], radii[face] = found[1:4]
             reach[face] = found[end] - FACE_PROBE_M  # the pin past the face
-        if joined:  # the barrel's wall round the pinless holes it takes in too
-            union = _union_reach(centres[face], outlines, unit) - WALL_GAP_M
-            walls[face] = np.where(np.isfinite(union), np.maximum(union, walls[face]), walls[face])
         # the fillets' tips a little inside the pin: on its face, the two flickered; the wall
         # along the pin between them a little outside it, so a cut shows the pin's own
         # section, not the solder's wall facing it
@@ -1535,9 +1748,7 @@ def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None, j
     # Its end, a hair inside the pin, per face; None where the pin leaves the hole there.
     ends = {"top": z_top + reach["top"] - PIN_INSET_M if reach["top"] < 0 else None,
             "bottom": z_bottom - reach["bottom"] + PIN_INSET_M if reach["bottom"] < 0 else None}
-    pads = {face: _union_reach(centres[face], [ring for ring in (rings[side], *(other[2][side] for other in joined))
-                                               if ring is not None and len(ring) >= 3], unit)
-            for side, face in enumerate(("top", "bottom"))}
+    pads = {"top": _radial(centres["top"], rings[0], unit), "bottom": _radial(centres["bottom"], rings[1], unit)}
     climbs, fillets = {}, {}
     steps = np.arange(THT_STEPS + 1) / THT_STEPS
     for face, edge in pads.items():
@@ -1558,6 +1769,407 @@ def _hole(drill, centre, rings, z_top, z_bottom, parts, lows, highs, own=None, j
         share = PART_SIDE_CLIMB if face == side else SOLDER_SIDE_CLIMB
         climbs[face] = max(WET_FILM_M, min(share * width, 0.8 * reach[face], MAX_THT_CLIMB_M))
     return _joint(centres, unit, walls, radii, pads, fillets, z_top, z_bottom, climbs, clears, ends)
+
+
+def _model_metal(footprint_id, named, cache):
+    """What of a footprint's shown model can be in its holes: every face of every part,
+    whatever its role or colour (a parts pack's shell is its "case", its legs one piece with
+    it; inside the board only legs and pins go through): [(triangles' corners (k, 3, 3),
+    their boxes' low and high corners (k, 3) each, the board side the part is on)], in the
+    board root's space, the faces turned out of each part (a mirrored part's too). `cache`:
+    these, per footprint, for this build."""
+    if footprint_id not in cache:
+        found = []
+        world_to_root = poses.to_root()
+        for name in board.model_objects_by_fp.get(footprint_id, ()):
+            obj = named.get(name)
+            if obj is None or obj.type not in SHAPED or obj.get("kls_role") == "field":
+                continue
+            frame = obj.parent
+            if frame is None or frame.get("kls_footprint") != 1:
+                frame = components.find(components.FRAME, footprint_id)
+            matrix = np.array(poses.in_root(obj, world_to_root), dtype=np.float64)
+            if not models.model_is_visible(frame, obj) or abs(np.linalg.det(matrix[:3, :3])) <= 1e-30:
+                continue
+            shape = _shape(obj)
+            if shape is None:
+                continue
+            co, corners, _ = shape[2]()
+            if not len(corners):
+                continue
+            co = co @ matrix[:3, :3].T + matrix[:3, 3]
+            a, b, c = (co[corners[:, index]] for index in range(3))
+            if np.einsum("ij,ij->i", a, np.cross(b, c)).sum() < 0:  # its faces turn in
+                corners = corners[:, ::-1]
+            each = co[corners]
+            found.append((each, each.min(axis=1), each.max(axis=1), obj.get("kls_side", "top")))
+        cache[footprint_id] = found
+    return cache[footprint_id]
+
+
+def _section(triangles, z, keep):
+    """Where the level `z` cuts `triangles` (k, 3, 3: solids' faces, turned out): segments
+    (n, 2, 2) in xy, each with the solid on its left; those whose middle `keep` (points ->
+    flags) takes, and none inside the solid (where pieces of a model overlap)."""
+    d = triangles[:, :, 2] - z
+    under = d < 0
+    crossing = under.any(axis=1) & ~under.all(axis=1)
+    tri, d, under = triangles[crossing], d[crossing], under[crossing]
+    if not len(tri):
+        return np.empty((0, 2, 2))
+    cut = np.stack([under[:, i] != under[:, (i + 1) % 3] for i in range(3)], axis=1)  # two of each three edges
+    points = []
+    for i in range(3):
+        j = (i + 1) % 3
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u = np.where(cut[:, i], d[:, i] / (d[:, i] - d[:, j]), 0.0)
+        points.append(tri[:, i, :2] + (tri[:, j, :2] - tri[:, i, :2]) * u[:, None])
+    points = np.stack(points, axis=1)
+    rows = np.arange(len(tri))
+    segments = np.stack((points[rows, np.argmax(cut, axis=1)], points[rows, 2 - np.argmax(cut[:, ::-1], axis=1)]), axis=1)
+    normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])[:, :2]
+    along = segments[:, 1] - segments[:, 0]
+    turned = along[:, 1] * normal[:, 0] - along[:, 0] * normal[:, 1] < 0  # the face's outside on its left
+    segments[turned] = segments[turned][:, ::-1]
+    segments = segments[(np.hypot(*along.T) > 1e-12) & keep(segments.mean(axis=1))]
+    if not len(segments):
+        return segments
+    along = segments[:, 1] - segments[:, 0]
+    out = segments.mean(axis=1) + np.column_stack((along[:, 1], -along[:, 0])) / np.hypot(*along.T)[:, None] * NUDGE_M
+    return segments[_winding(out, segments) == 0]
+
+
+def _winding(points, segments):
+    """Per point, how many times the outline `segments` (n, 2, 2: the solid on their left)
+    winds round it: 0 outside, overlapping pieces each counted."""
+    found = np.zeros(len(points), np.int64)
+    if not len(segments):
+        return found
+    a, b = segments[:, 0], segments[:, 1]
+    for start in range(0, len(points), 2048):
+        x, y = points[start:start + 2048, 0:1], points[start:start + 2048, 1:2]
+        side = (b[None, :, 0] - a[None, :, 0]) * (y - a[None, :, 1]) - (x - a[None, :, 0]) * (b[None, :, 1] - a[None, :, 1])
+        up = (a[None, :, 1] <= y) & (b[None, :, 1] > y) & (side > 0)
+        down = (a[None, :, 1] > y) & (b[None, :, 1] <= y) & (side < 0)
+        found[start:start + 2048] = up.sum(axis=1) - down.sum(axis=1)
+    return found
+
+
+def _nearest(points, segments):
+    """Per point, its distance to the nearest of `segments` (n, 2, 2) and the point on it."""
+    distance = np.full(len(points), np.inf)
+    foot = np.zeros((len(points), 2))
+    if not len(segments):
+        return distance, foot
+    a = segments[:, 0]
+    span = segments[:, 1] - a
+    length2 = np.maximum((span ** 2).sum(axis=1), 1e-30)
+    for start in range(0, len(points), 2048):
+        p = points[start:start + 2048]
+        t = np.clip(((p[:, None, :] - a[None]) * span[None]).sum(axis=2) / length2, 0.0, 1.0)
+        near = a[None] + t[..., None] * span[None]
+        gap = np.hypot(p[:, None, 0] - near[..., 0], p[:, None, 1] - near[..., 1])
+        best = gap.argmin(axis=1)
+        rows = np.arange(len(p))
+        distance[start:start + 2048] = gap[rows, best]
+        foot[start:start + 2048] = near[rows, best]
+    return distance, foot
+
+
+def _shifted(segments, by):
+    """`segments` (the solid on their left) each moved `by` out of the solid (in: negative);
+    where one ends at another's start, that point moved along their mean normal (mitred),
+    for both: no gap or overlap at the joint (slivers there)."""
+    along = segments[:, 1] - segments[:, 0]
+    normal = np.column_stack((along[:, 1], -along[:, 0])) / np.hypot(*along.T)[:, None]
+    moved = segments + by * normal[:, None, :]
+    starts = KDTree(len(segments))
+    for index, (x, y) in enumerate(segments[:, 0].tolist()):
+        starts.insert((x, y, 0.0), index)
+    starts.balance()
+    for index, (x, y) in enumerate(segments[:, 1].tolist()):
+        _, other, apart = starts.find((x, y, 0.0))
+        if other is None or other == index or apart > 1e-9:
+            continue
+        mean = normal[index] + normal[other]
+        size = float(np.hypot(*mean))
+        if size < 1e-6:  # it turns straight back
+            continue
+        mean /= size
+        moved[index, 1] = moved[other, 0] = segments[index, 1] + by / max(float(mean @ normal[index]), 0.5) * mean
+    return moved
+
+
+def _union_outline(rings, spacing, gap):
+    """The outline of overlapping `rings`' union (pads, drills), in pieces no longer than
+    `spacing`: each ring's, less what lies more than `gap` inside another and what runs
+    within `gap` of an earlier one's edge (two edges nearly one: slivers between them)."""
+    found = []
+    for index, ring in enumerate(rings):
+        pieces = _chopped(_ring_segments(ring), spacing)
+        middle = pieces.mean(axis=1)
+        keep = np.ones(len(pieces), bool)
+        for other, outline in enumerate(rings):
+            if other != index:
+                near = _nearest(middle, _ring_segments(outline))[0]
+                keep &= ~(_in_ring(middle, outline) & (near > gap)) & ~((other < index) & (near <= gap))
+        found.append(pieces[keep])
+    return np.concatenate(found) if found else np.empty((0, 2, 2))
+
+
+def _chopped(segments, spacing):
+    """`segments` cut into pieces no longer than `spacing`."""
+    along = segments[:, 1] - segments[:, 0]
+    counts = np.maximum(np.ceil(np.hypot(*along.T) / spacing).astype(int), 1)
+    index = np.repeat(np.arange(len(segments)), counts)
+    step = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
+    start, span = segments[index, 0], along[index]
+    return np.stack((start + span * (step / counts[index])[:, None], start + span * ((step + 1) / counts[index])[:, None]),
+                    axis=1)
+
+
+def _ring_segments(ring):
+    return np.stack((ring, np.roll(ring, -1, axis=0)), axis=1)
+
+
+def _alike(a, b):
+    """Two sections (`_section`) the same outline: every end of each on the other."""
+    return (len(a) > 0 and len(b) > 0 and _nearest(a.reshape(-1, 2), b)[0].max() < SAME_FACE_M
+            and _nearest(b.reshape(-1, 2), a)[0].max() < SAME_FACE_M)
+
+
+def _thinned(points, spacing):
+    """`points` with none nearer another than `spacing`, the first of each crowd kept."""
+    tree = KDTree(len(points))
+    for index, (x, y) in enumerate(points.tolist()):
+        tree.insert((x, y, 0.0), index)
+    tree.balance()
+    keep = np.ones(len(points), bool)
+    for index, (x, y) in enumerate(points.tolist()):
+        if keep[index]:
+            for _, other, _ in tree.find_range((x, y, 0.0), spacing):
+                if other != index:
+                    keep[other] = False
+    return points[keep]
+
+
+def _shaped(members, z_top, z_bottom, metal):
+    """A joint from the real outlines, for holes `_hole` cannot fill: holes that run into
+    each other, taken as one (a connector's L-shaped shell slot), and a leg rays from its
+    middle cannot follow (L-shaped, bent, off the middle). `members`: the holes, each
+    (drill, centre, pad rings (top, bottom), footprint id); `metal`: what of the footprint's
+    model can be in them (`_model_metal`). (vertices, triangles, smooth, in pin) as
+    `_joint`'s, or None with no metal in the holes.
+
+    The leg's outline where the board's faces and its middle cut it, the pads' and the
+    drills' walls: one flat triangulation over them holds the joint. Per triangle, stacked
+    slabs, each filled or not: the fillet under the bottom face, the barrel (the leg out of
+    it, round it PIN_CLEAR_M clear: a cut shows its own section; none where a leg ends
+    inside), the fillet over the top face (round the leg PIN_INSET_M into it: on its face the
+    two flickered). The joint is their outside. As `_hole`'s, each fillet falls from its
+    climb at the leg to a wet film over the pads' corners, squared, across a band as wide as
+    the pads allow all round (rounded into the leg's inside corners: `_soft_edge`); a leg
+    barely out of a face (COVER_M) is covered there, one ending inside lies under a flat
+    film."""
+    walls, drills, pads = [], [], {"top": [], "bottom": []}
+    for drill, centre, rings, _ in members:
+        size, angle, oval = drill["kls_drill_size"], drill.rotation_euler.z, drill.get("kls_drill_oval", False)
+        walls.append(_drill_outline(centre, size[0] - 2 * WALL_GAP_M, size[1] - 2 * WALL_GAP_M, angle, oval))
+        drills.append(_drill_outline(centre, size[0] + 2 * PIN_SLACK_M, size[1] + 2 * PIN_SLACK_M, angle, oval))
+        for side, face in enumerate(("top", "bottom")):
+            if rings[side] is not None and len(rings[side]) >= 3:
+                pads[face].append(rings[side])
+    every = np.concatenate([*drills, *pads["top"], *pads["bottom"]])
+    low, high = every.min(axis=0), every.max(axis=0)
+    # The model's faces round the holes, as far out of the board as a fillet climbs
+    corners, sides = [], []
+    for each, lo, hi, part_side in metal:
+        near =(np.all(hi[:, :2] >= low, axis=1) & np.all(lo[:, :2] <= high, axis=1)
+                & (hi[:, 2] >= z_bottom - MAX_THT_CLIMB_M) & (lo[:, 2] <= z_top + MAX_THT_CLIMB_M))
+        if near.any():
+            corners.append(each[near])
+            sides.append(part_side)
+    if not corners:
+        return None
+    corners = np.concatenate(corners)
+    heights = {"middle": 0.5 * (z_top + z_bottom), "top": z_top - FACE_PROBE_M, "bottom": z_bottom + FACE_PROBE_M}
+    cuts = {name: _section(corners, z, lambda points: _in_any(points, drills)) for name, z in heights.items()}
+    anchor = next((name for name in ("middle", "top", "bottom") if len(cuts[name]) >= 3), None)
+    if anchor is None:
+        return None
+    # How far the leg runs up and down from there: rays from just inside it
+    outline = cuts[anchor]
+    along = outline[:, 1] - outline[:, 0]
+    probes = outline.mean(axis=1) + np.column_stack((-along[:, 1], along[:, 0])) / np.hypot(*along.T)[:, None] * PIN_INSET_M
+    probes = probes[_winding(probes, outline) != 0]
+    if not len(probes):
+        return None
+    probes = probes[np.linspace(0, len(probes) - 1, min(len(probes), 16)).astype(int)]
+    tree = BVHTree.FromPolygons(corners.reshape(-1, 3).tolist(), np.arange(3 * len(corners)).reshape(-1, 3).tolist(),
+                                all_triangles=True)
+
+    def run(sign):  # its furthest (a tapered tip: its point), unless most rays find no end
+        found = [tree.ray_cast(Vector((x, y, heights[anchor])), Vector((0.0, 0.0, sign)), PIN_REACH_M)[3]
+                 for x, y in probes.tolist()]
+        ends = [hit for hit in found if hit is not None]
+        return max(ends) if 2 * len(ends) >= len(found) else PIN_REACH_M
+
+    reach = {"top": heights[anchor] + run(1.0) - z_top, "bottom": z_bottom - heights[anchor] + run(-1.0)}
+    # where the leg is in the barrel: a hair past an end inside it
+    present = (z_bottom if reach["bottom"] >= 0 else min(z_bottom - reach["bottom"] + PIN_INSET_M, z_top),
+               z_top if reach["top"] >= 0 else max(z_top + reach["top"] - PIN_INSET_M, z_bottom))
+    # One outline per different section (a straight leg: one for all)
+    distinct, same = [], {}
+    for name in ("middle", "top", "bottom"):
+        if len(cuts[name]):
+            same[name] = next((index for index, other in enumerate(distinct) if _alike(cuts[name], other)), len(distinct))
+            if same[name] == len(distinct):
+                distinct.append(cuts[name])
+    # Each face's fillet: about the leg where it leaves that face, as wide as the pads allow
+    part_side = sides[0]
+    fillets = {}
+    for face in ("top", "bottom"):
+        if reach[face] < 0 or face not in same:  # no leg out of this face: a flat film
+            continue
+        rings = pads[face] or walls
+        edge = [points[~_in_any(points, rings[:index] + rings[index + 1:])]  # the pads' outside edge
+                for index, points in enumerate(_dense(ring, MIN_GRID_M) for ring in rings)]
+        edge = np.concatenate(edge)
+        width = max(float(_nearest(edge, cuts[face])[0].min()), MIN_FILLET_M) if len(edge) else MIN_FILLET_M
+        if reach[face] >= COVER_M:
+            share = PART_SIDE_CLIMB if face == part_side else SOLDER_SIDE_CLIMB
+            climb = max(WET_FILM_M, min(share * width, 0.8 * reach[face], MAX_THT_CLIMB_M))
+        else:  # barely out: the solder runs over its end
+            climb = reach[face] + WET_FILM_M
+        fillets[face] = (same[face], width, climb)
+    spacing = float(np.clip(min((width for _, width, _ in fillets.values()), default=MAX_ROW_M * ROWS) / ROWS,
+                            MIN_ROW_M, MAX_ROW_M))
+    origin = 0.5 * (low + high)  # the triangulation near 0: its precision
+    # The constraints: the outlines of the walls' and each face's pads' unions (a bottom
+    # pad's edge along the top one's: once), each outline of the leg and that outline
+    # PIN_CLEAR_M out and PIN_INSET_M in
+    gap = 0.3 * spacing
+    wall_rings = [ring - origin for ring in walls]
+    pad_rings = {face: [ring - origin for ring in pads[face]] for face in ("top", "bottom")}
+    region = wall_rings + pad_rings["top"] + pad_rings["bottom"]
+    borders = [_union_outline(wall_rings, spacing, gap)]
+    for face in ("top", "bottom"):
+        found = _union_outline(pad_rings[face], spacing, gap)
+        if face == "bottom" and len(found) and len(borders[1]):
+            found = found[_nearest(found.mean(axis=1), borders[1])[0] > gap]
+        borders.append(found)
+    borders = np.concatenate(borders)
+    fixed = [borders]
+    outlines = [outline - origin for outline in distinct]
+    for outline in outlines:
+        fixed += [_chopped(outline, spacing), _chopped(_shifted(outline, PIN_CLEAR_M), spacing),
+                  _chopped(_shifted(outline, -PIN_INSET_M), spacing)]
+    fixed = np.concatenate(fixed)
+    fixed = fixed[np.hypot(*(fixed[:, 1] - fixed[:, 0]).T) > 1e-10]
+    # Points in rows round the leg across each fillet, `spacing` apart: on a fine grid, each
+    # moved out to its row
+    rowed = []
+    for index in sorted({index for index, _, _ in fillets.values()}):
+        count = int(np.ceil(max(width for which, width, _ in fillets.values() if which == index) / spacing)) + 1
+        xs = np.arange(low[0] - origin[0], high[0] - origin[0], 0.5 * spacing)
+        ys = np.arange(low[1] - origin[1], high[1] - origin[1], 0.5 * spacing)
+        grid = np.stack(np.meshgrid(xs, ys), axis=-1).reshape(-1, 2)
+        distance, foot = _nearest(grid, outlines[index])
+        row = np.rint(distance / spacing)
+        # (clear of the leg's outline PIN_CLEAR_M out: no sliver beside it)
+        take = (row * spacing - PIN_CLEAR_M > 0.4 * spacing) & (row <= count) & (_winding(grid, outlines[index]) == 0)
+        rowed.append(foot[take] + (grid[take] - foot[take]) * (row[take] * spacing / distance[take])[:, None])
+    points = np.concatenate(rowed) if rowed else np.empty((0, 2))
+    if len(points):  # clear of the pads' and walls' edges
+        points = _thinned(points[_in_any(points, region)], 0.7 * spacing)
+        points = points[_nearest(points, borders)[0] > 0.4 * spacing]
+    coords = np.concatenate((fixed.reshape(-1, 2), points))
+    edges = np.arange(2 * len(fixed)).reshape(-1, 2).tolist()
+    xy, _, faces, *_ = delaunay_2d_cdt(coords.tolist(), edges, [], 0, 1e-9)
+    xy = np.array([tuple(v) for v in xy], dtype=np.float64).reshape(-1, 2)
+    tris = np.array([face for face in faces if len(face) == 3], dtype=np.int64).reshape(-1, 3)
+    corner = xy[tris]
+    signed = ((corner[:, 1, 0] - corner[:, 0, 0]) * (corner[:, 2, 1] - corner[:, 0, 1]) -
+              (corner[:, 2, 0] - corner[:, 0, 0]) * (corner[:, 1, 1] - corner[:, 0, 1]))
+    tris = np.where((signed < 0)[:, None], tris[:, ::-1], tris)  # each turning anticlockwise
+    middle = xy[tris].mean(axis=1)
+    # What each triangle is in
+    in_drill = _in_any(middle, wall_rings)
+    in_pads = {face: _in_any(middle, pad_rings[face]) for face in ("top", "bottom")}
+    leg, clear, deep = [], np.zeros(len(tris), bool), []
+    for outline in outlines:
+        inside = _winding(middle, outline) != 0
+        distance = _nearest(middle, outline)[0]
+        leg.append(inside | (distance < PIN_CLEAR_M))
+        deep.append(inside & (distance > PIN_INSET_M))
+        clear |= leg[-1]
+    nothing = np.zeros(len(tris), bool)
+    holes = {face: deep[same[face]] if face in fillets and reach[face] >= COVER_M else nothing for face in ("top", "bottom")}
+    # The slabs, bottom up, and the levels between them: per point of the triangulation
+    surfaces = {}
+    for face in ("top", "bottom"):
+        if face in fillets:
+            index, width, climb = fillets[face]
+            soft = _soft_edge(xy, outlines[index][:, 0], outlines[index][:, 1])
+            soft[_winding(xy, outlines[index]) != 0] = 0.0
+            share = np.clip(1.0 - soft / width, 0.0, 1.0)
+            if reach[face] >= COVER_M:  # concave, up the leg
+                surfaces[face] = WET_FILM_M + (climb - WET_FILM_M) * share ** 2
+            else:  # over its end: a dome, level over the leg and flat into the film (no crease)
+                surfaces[face] = WET_FILM_M + (climb - WET_FILM_M) * share ** 2 * (3.0 - 2.0 * share)
+        else:
+            surfaces[face] = np.full(len(xy), WET_FILM_M)
+    inner = [z for z in present if z_bottom + 1e-6 < z < z_top - 1e-6]
+    planes = [z_bottom, *sorted(set(inner)), z_top]
+    levels = [z_bottom - surfaces["bottom"], *(np.full(len(xy), z) for z in planes), z_top + surfaces["top"]]
+    filled = [(in_pads["bottom"] | in_drill) & ~holes["bottom"]]
+    for below, above in zip(planes, planes[1:]):
+        through = present[0] - 1e-9 <= 0.5 * (below + above) <= present[1] + 1e-9
+        filled.append(in_drill & ~(leg[same[anchor]] if through else nothing))
+    filled.append((in_pads["top"] | in_drill) & ~holes["top"])
+    # The outside of the filled slabs: each level's triangles between a filled slab and an
+    # empty one, each slab's walls along the edges between a filled triangle and an empty
+    # one (or none)
+    count = len(xy)
+    found, smooth, in_pin = [], [], []
+    for level in range(len(levels)):
+        below = filled[level - 1] if level > 0 else nothing
+        above = filled[level] if level < len(filled) else nothing
+        for chosen, turned in ((below & ~above, False), (above & ~below, True)):
+            picked = tris[chosen][:, ::-1] if turned else tris[chosen]
+            found.append(picked + level * count)
+            outer = {0: "bottom", len(levels) - 1: "top"}.get(level)
+            smooth.append(np.full(len(picked), outer is not None))
+            # at the leg, but not the outside of solder over a leg's end (covered, or a film)
+            in_pin.append(clear[chosen] & (outer is None or bool(holes[outer].any())))
+    directed = np.concatenate((tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]))
+    owner = np.tile(np.arange(len(tris)), 3)
+    key = directed[:, 0] * count + directed[:, 1]
+    order = np.argsort(key)
+    at = np.minimum(np.searchsorted(key[order], directed[:, 1] * count + directed[:, 0]), len(key) - 1)
+    twin = np.where(key[order][at] == directed[:, 1] * count + directed[:, 0], owner[order][at], -1)
+    for slab, inside in enumerate(filled):
+        wall = inside[owner] & ~np.where(twin >= 0, inside[np.maximum(twin, 0)], False)
+        a, b = directed[wall, 0], directed[wall, 1]
+        lo, hi = slab * count, (slab + 1) * count
+        found.append(np.concatenate((np.column_stack((a + lo, b + lo, b + hi)), np.column_stack((a + lo, b + hi, a + hi)))))
+        smooth.append(np.zeros(2 * len(a), bool))
+        pin = clear[owner[wall]] | np.where(twin[wall] >= 0, clear[np.maximum(twin[wall], 0)], False)
+        in_pin.append(np.concatenate((pin, pin)))
+    triangles = np.concatenate(found)
+    if not len(triangles):
+        return None
+    vertices = np.concatenate([np.column_stack((xy + origin, z)) for z in levels])
+    used, triangles = np.unique(triangles, return_inverse=True)
+    vertices, triangles = vertices[used], triangles.reshape(-1, 3)
+    smooth, in_pin = np.concatenate(smooth), np.concatenate(in_pin)
+    a, b, c = (vertices[triangles[:, index]] for index in range(3))
+    # a sliver left (near collinear points) shaded smooth darkens round it: its normal is noise
+    longest = np.maximum(np.maximum(((b - a) ** 2).sum(axis=1), ((c - b) ** 2).sum(axis=1)), ((a - c) ** 2).sum(axis=1))
+    smooth &= np.linalg.norm(np.cross(b - a, c - a), axis=1) > 0.02 * longest
+    if np.einsum("ij,ij->i", a, np.cross(b, c)).sum() < 0:  # faces turn out of the solid
+        triangles = triangles[:, ::-1]
+    return vertices, triangles, smooth, in_pin
 
 
 def _own_parts(footprint_id, named, owned):

@@ -173,7 +173,9 @@ Any USD tool opens this file and shows the prims and their transforms; reference
 
 **Roots and poses.** Everything a board owns hangs from its root Empty, and the add-on places it in the root's space: KiCad nanometres around the board's origin, Z 0 at the bottom face. So a board moves as one, and nothing it draws needs to know where it stands; only what looks at the scene as a whole works in world space: picking, the camera and lights, collisions, the cut plane, the views. A board's pose is kept in KiCad's frame, not around its centre, which moves with an outline edit; the panel's numbers are worked out about the centre each time. A move by hand updates the pose, a KiCad frame places the root from it, and an undo step carries it back with the root.
 
-**The picked board.** Tools that draw on one board at a time, the fold, a finding's drawing and markers, the cut plane's section, the Diff pairs list, work on the picked board; picking another hands them over, and the board left lies flat again.
+**The picked board.** Tools that draw on one board at a time, the fold, a finding's drawing and markers, the cut plane's section, the Diff pairs list, work on the picked board; picking another hands them over. A folded board left keeps its fold as it shows: its copies hold their angles, its parts stay where they fold to, and its bends' handles go with the fold to the picked board. Picked again, it folds live from where it was.
+
+**Solder across boards.** Reflowed solder takes the other shown boards' metal too: a pin of another board's part in a plated hole gets its through-hole joint (a header's pins through a flex), and another board's pads over a paste aperture count as a lead's metal, as they show, folded or flat. It is built again when a board moves, folds, or is shown, hidden or removed.
 
 **Saved copies.** Each board collection records its board frame and stack-up; the root carries its pose; the scene the session's offset. Reopening a `.blend` rebuilds the slots from the collections, without their KiCads, and the hole masks were packed into the file when it was saved.
 
@@ -199,7 +201,7 @@ Any USD tool opens this file and shows the prims and their transforms; reference
 - A dump file (`.kls`) always loads as board 1.
 - View-only boards (**Import…**) are not in any KiCad: clicks do not select on them, and a package exported from a turned board is shown unturned.
 - The collision check is a box check: parts are boxes, boards are their outlines. It says where to look, not whether a 0.1 mm clearance holds.
-- The cut plane, fold, findings and Diff pairs work on the picked board only.
+- The cut plane, fold, findings and Diff pairs work on the picked board only. A folded board that is not picked shows its fold as it was left: an edit to it (a live change, a highlight) folds in once it is picked again.
 - The arrangement places KiCad frames. A board moved in KiCad (its outline redrawn somewhere else) stands where its coordinates now put it; re-save the arrangement after such an edit.
 
 ## Disclaimer
