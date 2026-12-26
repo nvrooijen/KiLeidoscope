@@ -3,7 +3,7 @@
 bl_info = {
     "name": "KiLeidoscope",
     "author": "KiLeidoscope contributors",
-    "version": (1, 0, 2),
+    "version": (1, 0, 3),
     "blender": (5, 1, 0),
     "location": "View3D > Sidebar > KiLeidoscope",
     "description": "View read-only KiCad board geometry from a dump or live bridge",
@@ -1321,6 +1321,8 @@ def _draw_wire(layout, scene, label, item):
     length_why = wires.length_fixed(item)
     if length_why:  # a cable's wire whose Length places nothing now: shown, not to be changed
         fixed = {**fixed, "length_mm": round(item.length_mm, 1)}
+    if wires.cable_finish(item):  # a cable's wire: its conductor's finish the cable's, shown, not to be changed
+        fixed = {**fixed, "finish": wires.cable_finish(item)}
     gauge_awg = fixed.get("gauge", item.gauge) != "FOOTPRINT"
     main = [("gauge", "Gauge"), ("colour", "Colour"), ("cable", "Cable"),
             *((("cable_length_mm", "Cable length (mm)"),) if cabled else ()), ("direction", "Direction"),
