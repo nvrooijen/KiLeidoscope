@@ -11,6 +11,11 @@ For the render only, the scene camera's clip_start/clip_end are narrowed to the
 render-visible objects' depth span plus a generous margin, never widened, and
 restored when the frame is done. Nothing that was inside the range is clipped:
 the margin covers stale bounding boxes and instances outside an object's own box.
+
+A perspective camera's depth step grows with distance^2 / clip_start, so close up the
+margin is no help: 150 mm from a board with clip_start 0.1 mm, sheets 2 um apart or less
+swapped places (measured, tests/blender/run_render_depth.py), and a film capacitor's
+0.5 um metal coat flickered. There clip_start goes to at least half the nearest depth.
 """
 
 import math
@@ -21,30 +26,93 @@ from mathutils import Matrix, Vector
 
 
 MARGIN_M = 1.0  # a 2 m range still resolves ~0.1 um
+NEAR_SHARE = 0.5  # perspective: clip_start at least this share of the nearest depth
 GEOMETRY = {"MESH", "CURVE", "CURVES", "SURFACE", "META", "FONT", "POINTCLOUD", "VOLUME", "GREASEPENCIL"}
 _saved = {}  # camera datablock name -> (clip_start, clip_end) set by the user
 
 
+def rendered_objects(scene):
+    """The scene's objects that render: not hidden themselves, and in a collection that renders."""
+    names = set()
+
+    def visit(layer):
+        if layer.exclude or layer.collection.hide_render:
+            return
+        names.update(obj.name for obj in layer.collection.objects if not obj.hide_render)
+        for child in layer.children:
+            visit(child)
+
+    for view_layer in scene.view_layers:
+        if view_layer.use:
+            visit(view_layer.layer_collection)
+    return [obj for obj in scene.objects if obj.name in names]
+
+
+# An object's box: the corners of its six faces, in Object.bound_box's order.
+FACES = ((0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4), (3, 2, 6, 7), (0, 3, 7, 4), (1, 2, 6, 5))
+
+
+def view_sides(scene, camera):
+    """The four sides of a perspective camera's view, as normals pointing into it (camera space, through its eye)."""
+    frame = camera.data.view_frame(scene=scene)
+    middle = sum(frame, Vector())
+    sides = [frame[k].cross(frame[(k + 1) % 4]).normalized() for k in range(4)]
+    return [side if side.dot(middle) > 0 else -side for side in sides]
+
+
+def nearest_in_view(box, sides):
+    """Nearest depth of the part of `box` (8 corners, camera space) inside the view; inf if none is."""
+    axes = Matrix((box[4] - box[0], box[3] - box[0], box[1] - box[0])).transposed()
+    try:
+        if all(0 <= t <= 1 for t in axes.inverted() @ -box[0]):
+            return 0.0  # the eye is in the box
+    except ValueError:
+        pass  # a flat box
+    low = math.inf
+    for face in FACES:
+        corners = [box[k] for k in face]
+        for side in sides:
+            kept = []
+            for k, here in enumerate(corners):
+                last = corners[k - 1]
+                d_last, d_here = side.dot(last), side.dot(here)
+                if (d_last >= 0) != (d_here >= 0):
+                    kept.append(last.lerp(here, d_last / (d_last - d_here)))
+                if d_here >= 0:
+                    kept.append(here)
+            corners = kept
+        low = min([low] + [-corner.z for corner in corners])
+    return low
+
+
 def depth_range(scene, camera):
-    """Nearest and farthest depth (m, along the view axis) of render-visible geometry."""
+    """Nearest and farthest depth (m, along the view axis) of render-visible geometry. For a perspective camera the
+    nearest is that of the part in view: a wall that runs on behind the camera is as near as what shows of it."""
     to_camera = camera.matrix_world.inverted()
-    low, high = math.inf, -math.inf
+    boxes = []
 
     def visit(obj, matrix, level):
-        nonlocal low, high
         if obj.instance_type == "COLLECTION" and obj.instance_collection is not None and level < 8:
             offset = matrix @ Matrix.Translation(-Vector(obj.instance_collection.instance_offset))
             for child in obj.instance_collection.all_objects:
                 visit(child, offset @ child.matrix_world, level + 1)
         if obj.type not in GEOMETRY:
             return
-        for corner in obj.bound_box:
-            depth = -(to_camera @ (matrix @ Vector(corner))).z
-            low, high = min(low, depth), max(high, depth)
+        box = [to_camera @ (matrix @ Vector(corner)) for corner in obj.bound_box]
+        depths = [-corner.z for corner in box]
+        boxes.append((min(depths), max(depths), box))
 
-    for obj in scene.objects:
-        if not obj.hide_render and obj != camera:
+    for obj in rendered_objects(scene):
+        if obj != camera:
             visit(obj, obj.matrix_world, 0)
+    low = min((box[0] for box in boxes), default=math.inf)
+    high = max((box[1] for box in boxes), default=-math.inf)
+    if camera.data.type == "PERSP" and boxes:
+        sides, low = view_sides(scene, camera), math.inf
+        for nearest, _farthest, box in sorted(boxes, key=lambda item: item[0]):
+            if nearest >= low:
+                break
+            low = min(low, nearest_in_view(box, sides))
     return low, high
 
 
@@ -58,6 +126,8 @@ def fit(scene):
     if not math.isfinite(low):
         return None
     near = max(data.clip_start, low - MARGIN_M)
+    if data.type == "PERSP":
+        near = max(near, low * NEAR_SHARE)
     far = min(data.clip_end, high + MARGIN_M)
     if far <= near or (near, far) == (data.clip_start, data.clip_end):
         return None
