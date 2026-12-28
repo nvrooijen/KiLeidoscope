@@ -579,7 +579,8 @@ def _gather():
                     "bottom": _layers_at(read_attribute(mesh, "z_bottom", np.float32) + lift)}
             # Plug, fill, cap and tents, as apply.refresh_protection resolved them.
             vias.update({name: read_attribute(mesh, name, np.float32) > 0.5
-                         for name in ("core_top", "core_bottom", "fill_copper", "tent_top", "tent_bottom", "plug_ink")
+                         for name in ("core_top", "core_bottom", "fill_copper", "tent_top", "tent_bottom", "plug_ink",
+                                      "flush_top", "flush_bottom")
                          if name in mesh.attributes})
             if "cap" in mesh.attributes:  # the cap plating's thickness, 0 where uncapped
                 vias["capped"] = read_attribute(mesh, "cap", np.float32) > 0

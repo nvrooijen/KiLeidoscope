@@ -509,12 +509,14 @@ def vias():
     `ring_top`/`ring_bottom`: it has an annular ring there (KiCad's "Annular rings"). An end on
     inner copper (a blind via's floor, a buried via's ends) is a flat land on that copper,
     plated like the barrel; `z_top`/`z_bottom` stand `Land Lift` outside the copper they end
-    on. A `drilled` via is see-through in its bore (holes.py), so its lands read as rings
+    on. `flush_top`/`flush_bottom`: its land there lies in a pad (apply.refresh_flush): plated
+    over together with the pad, so no cap stands on it, and it ends just under the pad's face.
+    A `drilled` via is see-through in its bore (holes.py), so its lands read as rings
     and its core reaches the surface. An outer end with neither ring nor cap (KiCad left the
     unused ring off, as on micro vias) has no copper there: its barrel, tent and core end at
     the laminate face. `Plating`: the barrel's wall, inside the drill (the bore is the drill
     less twice that)."""
-    group, source, sink = _group("KLS_Vias_v15", (("Material", "NodeSocketMaterial"),
+    group, source, sink = _group("KLS_Vias_v16", (("Material", "NodeSocketMaterial"),
                                                    ("Drill Material", "NodeSocketMaterial"),
                                                    ("Bare Drill Material", "NodeSocketMaterial"),
                                                    ("Top Thickness", "NodeSocketFloat"),
@@ -593,20 +595,22 @@ def vias():
 
     diameter = _named(nodes, "diameter")
     drill = _named(nodes, "drill")
-    top = _named(nodes, "z_top")
-    bottom = _named(nodes, "z_bottom")
+    sunk = math("MULTIPLY", source.outputs["Land Lift"], 0.5)  # in a pad: under its face, over a track's
+    top = math("SUBTRACT", _named(nodes, "z_top"), math("MULTIPLY", _named(nodes, "flush_top"), sunk))
+    bottom = math("ADD", _named(nodes, "z_bottom"), math("MULTIPLY", _named(nodes, "flush_bottom"), sunk))
     bore = math("MAXIMUM", math("MULTIPLY_ADD", source.outputs["Plating"], -2.0, drill), math("MULTIPLY", drill, 0.2))
     circle = nodes.new("GeometryNodeMeshCircle")
     circle.fill_type = "NGON"
     circle.inputs["Vertices"].default_value = VIA_VERTICES
     circle.inputs["Radius"].default_value = 0.5
 
-    def outer_land(z, copper, selection, sign, width):
+    def outer_land(z, copper, selection, sign, width, flush):
         """A land on outer copper (sign -1 on top, +1 at the bottom), `width` across, on the
         `selection` vias: a disk at the copper surface, or, for thick `copper`, a cylinder from
-        its inner face out through it and a capped via's `cap` plating, which stands proud."""
-        shape, scale_z = _disk_or_cylinder(nodes, links, math("ADD", copper, _named(nodes, "cap")), VIA_VERTICES,
-                                           1.0, copper)
+        its inner face out through it and a capped via's `cap` plating, which stands proud
+        (not in a pad: `flush`)."""
+        cap = math("MULTIPLY", _named(nodes, "cap"), math("SUBTRACT", 1.0, flush))
+        shape, scale_z = _disk_or_cylinder(nodes, links, math("ADD", copper, cap), VIA_VERTICES, 1.0, copper)
         return on_points(shifted_points(math("MULTIPLY_ADD", copper, sign, z)), selection, shape,
                          _xyz(nodes, links, width, math("MULTIPLY", scale_z, -sign)))  # grown back outward
 
@@ -624,8 +628,9 @@ def vias():
     for z, thickness, end, sign in ((top, "Top Thickness", "top", -1.0), (bottom, "Bottom Thickness", "bottom", 1.0)):
         copper = source.outputs[thickness]
         ringless = logic("NIMPLY", flag(f"outer_{end}"), flag(f"ring_{end}"))
-        ends += [outer_land(z, copper, flag(f"ring_{end}"), sign, diameter),
-                 outer_land(z, copper, logic("AND", ringless, capped), sign, drill)]
+        flush = _named(nodes, f"flush_{end}")
+        ends += [outer_land(z, copper, flag(f"ring_{end}"), sign, diameter, flush),
+                 outer_land(z, copper, logic("AND", ringless, capped), sign, drill, flush)]
     lands = painted("Material", *ends)
 
     # Finished like the pads, or bare copper where a tent, plug or fill kept the finish out.

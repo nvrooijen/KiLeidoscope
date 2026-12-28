@@ -440,6 +440,7 @@ def _apply_pads(header, arrays):
     _apply_drills(header, arrays)
     highlight.refresh(layer, "pads")  # pads on a highlighted net follow edits
     if layer in ("F.Cu", "B.Cu"):
+        refresh_flush()  # a capped via's land lies flush in a pad
         solder.invalidate()  # through-hole joints sit on these pads and in their drills
 
 
@@ -1021,6 +1022,7 @@ def refresh_protection(highlights=True):
                          ("tent_top", found["tent_top"]), ("tent_bottom", found["tent_bottom"]),
                          ("bare_barrel", ~found["finished"])):
         write_attribute(mesh, name, "FLOAT", np.asarray(values, np.float32))
+    refresh_flush()
     mesh.update()
     board.via_too_big = int(found["too_big"].sum())
     drilled = found["drilled"]  # rings; tents and cores close them
@@ -1028,6 +1030,29 @@ def refresh_protection(highlights=True):
     if highlights:
         highlight.refresh(kind="vias")
     cut.invalidate()
+
+
+def refresh_flush():
+    """Per outer end of each capped via, whether its land lies in a pad there (`flush_top`,
+    `flush_bottom`, for nodes.vias and the cut): the fab plates the cap and the pad together,
+    flat. Standing proud, a cap came through the solder on that pad."""
+    vias = lookup("KLS vias") if board.collection is not None else None
+    if vias is None or "cap" not in vias.data.attributes:
+        return
+    mesh = vias.data
+    capped = np.flatnonzero(read_attribute(mesh, "cap", np.float32) > 0)
+    xy = read_coordinates(mesh)[:, :2].astype(np.float64) if len(capped) else np.empty((0, 2))
+    radius = read_attribute(mesh, "diameter", np.float32).astype(np.float64) / 2
+    for end, layer in (("top", "F.Cu"), ("bottom", "B.Cu")):
+        found = np.zeros(len(mesh.vertices), bool)
+        if len(capped):
+            found[capped[solder.on_pads(lookup(f"KLS {layer} pads"), xy[capped], radius[capped])]] = True
+        found &= read_attribute(mesh, f"outer_{end}", np.float32) > 0.5
+        name = f"flush_{end}"
+        if name not in mesh.attributes or not np.array_equal(read_attribute(mesh, name, np.float32) > 0.5, found):
+            write_attribute(mesh, name, "FLOAT", found.astype(np.float32))
+            vias.update_tag()
+            cut.invalidate()
 
 
 def refresh_plating():
