@@ -329,3 +329,47 @@ def test_strips_that_share_board_otherwise_are_a_problem():
     assert [p["message"] for p in report["problems"]] == [
         "Bend 1 and bend 2 share board: their curves overlap, and flex mode folds each on its own. Move them "
         "apart or make the curves shorter; a bend and a twist across the same tail fold together"]
+
+
+def test_a_large_board_is_compared_in_blocks_with_the_same_result(monkeypatch):
+    random = np.random.default_rng(1)
+    points = random.uniform(-1, 1, (500, 2))
+    around = np.linspace(0, 2 * math.pi, 60, endpoint=False)
+    ring = np.stack((np.cos(around), np.sin(around)), axis=1) * random.uniform(0.4, 0.9, (60, 1))
+    edges = foldmath._ring_segments(ring)
+    distance, within = foldmath.edge_distance(points, edges), foldmath.inside(points, ring)
+    largest = []
+    norm = np.linalg.norm
+    monkeypatch.setattr(foldmath, "PAIRS_AT_ONCE", 700)  # 11 points at a time
+    monkeypatch.setattr(np.linalg, "norm", lambda values, **kwargs: largest.append(values.size) or norm(values, **kwargs))
+    assert np.array_equal(foldmath.edge_distance(points, edges), distance)
+    assert np.array_equal(foldmath.inside(points, ring), within)
+    assert max(largest) <= 2 * 700
+
+
+@pytest.mark.parametrize("on_a_grid", [False, True])
+def test_points_by_height_answer_as_every_pair_does(monkeypatch, on_a_grid):
+    """On a grid many points lie on corners, on edges and level with them."""
+    random = np.random.default_rng(3)
+    around = np.linspace(0, 2 * math.pi, 40, endpoint=False)
+    ring = np.stack((np.cos(around), np.sin(around)), axis=1) * random.uniform(0.3, 1.0, (40, 1))
+    points = random.uniform(-1.1, 1.1, (3000, 2))
+    if on_a_grid:
+        ring, points = np.round(ring, 1), np.round(points, 1)
+    points = np.vstack((points, ring, (ring + np.roll(ring, -1, axis=0)) / 2))
+    edges = foldmath._ring_segments(ring)
+    within, distance = foldmath.inside(points, ring), foldmath.edge_distance(points, edges)
+    assert np.array_equal(foldmath._inside_by_height(points, ring), within)
+    for reach in (1e-7, 0.05):
+        assert np.array_equal(foldmath.near_edges(points, edges, reach), distance < reach)
+    assert not foldmath.near_edges(points, edges[:0], 1.0).any()
+
+
+def test_a_bend_cuts_only_the_faces_in_its_strip():
+    plan, _ = make_plan(*bend(42, "90° R2"))
+    (planes, ring), (edges, everywhere) = foldmath.cuts(plan)
+    assert len(planes) == 10 and len(edges) == 2 * 3 and everywhere is None
+    folded = plan.bends[0]
+    assert np.ptp((ring - folded.origin[:2]) @ folded.normal[:2]) == pytest.approx(folded.width)
+    assert np.ptp((ring - folded.origin[:2]) @ folded.axis[:2]) == pytest.approx(folded.length + 2 * folded.width)
+    assert [len(plane) for plane in foldmath.cut_planes(plan)] == [2] * 16

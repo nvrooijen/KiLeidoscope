@@ -51,6 +51,7 @@ from typing import NamedTuple
 import numpy as np
 
 MIN_ANGLE = 1e-6  # radians: flatter is flat (the Geometry Nodes group keeps the radius finite with it)
+PAIRS_AT_ONCE = 1_000_000  # points times edges compared in one go: about 50 MB, whatever the board
 RAMP_M = 50e-6  # the slope from rigid board down to the thin flex, at their boundary
 TWIST_PITCH_M = 0.5e-3  # a twist's strip is also cut along the tail this far apart
 PIECE_M = 1e-3  # a bend's or twist's strip is cut at least this often, so a wide radius stays smooth
@@ -311,8 +312,16 @@ def stiffener_look(material):
 
 # --- Tags -----------------------------------------------------------------------------------
 
+def _blocks(points, others):
+    """`points` in parts small enough to compare with `others` edges at once."""
+    step = max(1, PAIRS_AT_ONCE // others)
+    return [points[start:start + step] for start in range(0, len(points), step)]
+
+
 def inside(points, ring) -> np.ndarray:
     """Even-odd point in polygon for (n, 2) points against an (m, 2) ring."""
+    if len(points) * len(ring) > PAIRS_AT_ONCE:
+        return _inside_by_height(points, ring)
     x, y = points[:, 0:1], points[:, 1:2]
     x1, y1 = ring[:, 0], ring[:, 1]
     x2, y2 = np.roll(x1, -1), np.roll(y1, -1)
@@ -322,10 +331,50 @@ def inside(points, ring) -> np.ndarray:
     return np.count_nonzero(crosses & (x < at), axis=1) % 2 == 1
 
 
+def _inside_by_height(points, ring) -> np.ndarray:
+    """`inside` for many points: each edge only against the points level with it, found in a
+    list sorted by height. The same comparisons that count, so the same answer."""
+    x, y = points[:, 0], points[:, 1]
+    (left, below), (right, above) = ring.min(axis=0), ring.max(axis=0)
+    near = np.flatnonzero((y >= below) & (y < above) & (x >= left) & (x <= right))
+    near = near[np.argsort(y[near])]
+    x, y = x[near], y[near]
+    a, b = ring, np.roll(ring, -1, axis=0)
+    first = np.searchsorted(y, np.minimum(a[:, 1], b[:, 1]))
+    last = np.searchsorted(y, np.maximum(a[:, 1], b[:, 1]))
+    odd = np.zeros(len(near), dtype=bool)
+    for k in np.flatnonzero(last > first):
+        level = slice(first[k], last[k])
+        odd[level] ^= x[level] < a[k, 0] + (y[level] - a[k, 1]) * (b[k, 0] - a[k, 0]) / (b[k, 1] - a[k, 1])
+    found = np.zeros(len(points), dtype=bool)
+    found[near] = odd
+    return found
+
+
+def near_edges(points, segments, reach) -> np.ndarray:
+    """Whether each of (n, 2) points lies less than `reach` from any of (m, 2, 2) segments:
+    `edge_distance(...) < reach`, with each segment only against the points round it."""
+    found = np.zeros(len(points), dtype=bool)
+    order = np.argsort(points[:, 1])
+    level = points[order, 1]
+    low, high = (segments.min(axis=1), segments.max(axis=1)) if len(segments) else (np.empty((0, 2)),) * 2
+    first = np.searchsorted(level, low[:, 1] - reach)
+    last = np.searchsorted(level, high[:, 1] + reach, "right")
+    for k in np.flatnonzero(last > first):
+        here = order[first[k]:last[k]]
+        x = points[here, 0]
+        here = here[~found[here] & (x >= low[k, 0] - reach) & (x <= high[k, 0] + reach)]
+        if len(here):
+            found[here] = edge_distance(points[here], segments[k:k + 1]) < reach
+    return found
+
+
 def edge_distance(points, segments) -> np.ndarray:
     """Distance from (n, 2) points to the nearest of (m, 2, 2) segments; inf without any."""
     if not len(segments):
         return np.full(len(points), np.inf)
+    if len(points) * len(segments) > PAIRS_AT_ONCE:
+        return np.concatenate([edge_distance(block, segments) for block in _blocks(points, len(segments))])
     a, b = segments[:, 0], segments[:, 1]
     span = b - a
     lengths = np.maximum(np.einsum("ij,ij->i", span, span), 1e-30)
@@ -478,15 +527,19 @@ def flexness(xy, fold_plan):
         return share
     in_zone, near = np.zeros(len(xy), dtype=bool), np.zeros(len(xy), dtype=bool)
     for zone in fold_plan.zones:
-        distance = edge_distance(xy, _ring_segments(zone))
-        here = inside(xy, zone) | (distance < 1e-7)
+        here = inside(xy, zone)
+        out = np.flatnonzero(~here)  # distances count for these only: on the edge, or just past it
+        here[out] = near_edges(xy[out], _ring_segments(zone), 1e-7)
         in_zone |= here
-        near |= here | (distance < NEAR_ZONE_M)
+        if fold_plan.transitions:  # (a board all flex has no rigid edge to be near)
+            out = np.flatnonzero(~here)
+            near |= here
+            near[out] |= near_edges(xy[out], _ring_segments(zone), NEAR_ZONE_M)
     if not fold_plan.transitions:
         share[in_zone] = 1.0
         return share
-    if near.any():
-        points = xy[near]
+    for rows_near in _blocks(np.flatnonzero(near), len(fold_plan.transitions)):  # (memory: points times edges)
+        points = xy[rows_near]
         segments = np.array(fold_plan.transitions, dtype=np.float64).reshape(-1, 2, 2)
         a, span = segments[:, 0], segments[:, 1] - segments[:, 0]
         lengths = np.hypot(span[:, 0], span[:, 1])
@@ -498,46 +551,62 @@ def flexness(xy, fold_plan):
         # Signed distance to the nearest edge's line: positive on its flex side (its left).
         side = (span[nearest, 0] * relative[rows, nearest, 1]
                 - span[nearest, 1] * relative[rows, nearest, 0]) / lengths[nearest]
-        share[near] = np.clip(side / RAMP_M, 0.0, 1.0)
+        share[rows_near] = np.clip(side / RAMP_M, 0.0, 1.0)
     return share
 
 
 def cut_planes(fold_plan, per_degree=10.0):
     """(point, normal) planes the flat meshes are cut along: across every bend's strip, so it
     can curve, and along the flex's edges with rigid board, for the step down to thin flex."""
+    return [plane for planes, _ in cuts(fold_plan, per_degree) for plane in planes]
+
+
+def strip_ring(bend) -> np.ndarray:
+    """A bend's or twist's strip as `tags` takes it: its width, and past its line's ends."""
+    half, ends = bend.width / 2, bend.length / 2 + bend.width
+    return np.array([bend.origin[:2] + u * bend.axis[:2] + v * bend.normal[:2]
+                     for u, v in ((-ends, -half), (ends, -half), (ends, half), (-ends, half))])
+
+
+def cuts(fold_plan, per_degree=10.0):
+    """`cut_planes` by what they are for: [(its planes, the ring only whose faces they need
+    to cut, or None: every face)]. A straight bend's or twist's cut its strip alone: across
+    the whole board, forty folds made a mesh of 30 000 faces one of 280 000."""
+    found = [(_bend_planes(fold_plan, bend, per_degree), strip_ring(bend) if bend.kind in ("bend", "twist")
+              and not bend.closed and not bend.local else None) for bend in fold_plan.bends]
     planes = []
-    for bend in fold_plan.bends:
-        if bend.closed:  # all round its tip: each plane through it cuts both ways, so half a turn of them
-            step = math.radians(per_degree / 2) * bend.alpha / (bend.alpha + abs(bend.target))
-            for k in range(math.ceil(math.pi / step)):
-                generator = rotate(bend.ray[None], np.zeros(3), bend.spin, k * step)[0]
-                planes.append((bend.pivot.copy(), np.cross(bend.spin, generator)))
-            continue
-        if bend.kind == "cone":  # a fan of planes through its tip, one every few degrees of its turn
-            count = max(8, math.ceil(math.degrees(bend.alpha + abs(bend.target)) / (per_degree / 2)))
-            for k in range(count + 1):
-                generator = rotate(bend.ray[None], np.zeros(3), bend.spin, bend.alpha * k / count)[0]
-                planes.append((bend.pivot.copy(), np.cross(bend.spin, generator)))
-            continue
-        twist = bend.kind == "twist"
-        # A twisted strip is no cylinder: finer across it, and cut along it too (TWIST_PITCH_M).
-        count = max(12 if twist else 6, math.ceil(abs(math.degrees(bend.target)) / (per_degree / 3 if twist
-                                                                                      else per_degree)),
-                    math.ceil(bend.width / PIECE_M))
-        limit = (fold_plan.regions[bend.child],) if bend.local else ()  # a dome's finger: only across it
-        for k in range(count + 1):
-            planes.append((bend.origin + bend.normal * (-bend.width / 2 + bend.width * k / count), bend.normal,
-                           *limit))
-        if twist:
-            lanes = max(4, math.ceil(bend.length / TWIST_PITCH_M))
-            planes += [(bend.origin + bend.axis * (-bend.length / 2 + bend.length * k / lanes), bend.axis)
-                       for k in range(1, lanes)]
     for a, b in fold_plan.transitions:
         span = np.array(b) - np.array(a)
         across = np.array((-span[1], span[0], 0.0)) / np.hypot(*span)
         for offset in (0.0, RAMP_M, -RAMP_M):
             planes.append((np.array((a[0], a[1], 0.0)) + across * offset, across))
-    return planes
+    return found + [(planes, None)]
+
+
+def _bend_planes(fold_plan, bend, per_degree):
+    """One bend's `cut_planes`."""
+    if bend.closed:  # all round its tip: each plane through it cuts both ways, so half a turn of them
+        step = math.radians(per_degree / 2) * bend.alpha / (bend.alpha + abs(bend.target))
+        turns = [k * step for k in range(math.ceil(math.pi / step))]
+    elif bend.kind == "cone":  # a fan of planes through its tip, one every few degrees of its turn
+        count = max(8, math.ceil(math.degrees(bend.alpha + abs(bend.target)) / (per_degree / 2)))
+        turns = [bend.alpha * k / count for k in range(count + 1)]
+    else:
+        twist = bend.kind == "twist"
+        # A twisted strip is no cylinder: finer across it, and cut along it too (TWIST_PITCH_M).
+        count = max(12 if twist else 6, math.ceil(abs(math.degrees(bend.target)) / (per_degree / 3 if twist
+                                                                                    else per_degree)),
+                    math.ceil(bend.width / PIECE_M))
+        limit = (fold_plan.regions[bend.child],) if bend.local else ()  # a dome's finger: only across it
+        planes = [(bend.origin + bend.normal * (-bend.width / 2 + bend.width * k / count), bend.normal, *limit)
+                  for k in range(count + 1)]
+        if twist:
+            lanes = max(4, math.ceil(bend.length / TWIST_PITCH_M))
+            planes += [(bend.origin + bend.axis * (-bend.length / 2 + bend.length * k / lanes), bend.axis)
+                       for k in range(1, lanes)]
+        return planes
+    return [(bend.pivot.copy(), np.cross(bend.spin, rotate(bend.ray[None], np.zeros(3), bend.spin, turn)[0]))
+            for turn in turns]
 
 
 # --- The fold -------------------------------------------------------------------------------

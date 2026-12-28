@@ -1481,7 +1481,9 @@ def _draw_flex(layout, scene):
         column.label(text=f"{use.capitalize()} flex needs {need}× or more" if need is not None
                      else "Dynamic flex: 1 or 2 copper layers only")
     _draw_stiffeners(box, found.get("stiffeners", ()))
-    if fold.foldable():
+    if fold.failed():
+        _draw_wrapped(box, fold.failed(), icon="ERROR")
+    elif fold.foldable():
         box.prop(scene, boardprops.name("kileido_fold"), text="Fold", slider=True)
         _draw_steps(box, scene)
         _draw_animation(box, scene)
@@ -1607,7 +1609,7 @@ class KILEIDO_OT_fold_animation(bpy.types.Operator):
         scene = context.scene
         frames, fps = boardprops.get(scene, "kileido_fold_frames"), boardprops.get(scene, "kileido_fold_fps")
         if not fold.key_animation(frames, fps):
-            self.report({"WARNING"}, "Nothing to fold: no bends on this board")
+            self.report({"WARNING"}, fold.failed() or "Nothing to fold: no bends on this board")
             return {"CANCELLED"}
         self.report({"INFO"}, f"Fold keyed over frames 1-{frames} at {fps} fps")
         return {"FINISHED"}

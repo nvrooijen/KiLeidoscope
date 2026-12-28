@@ -19,6 +19,7 @@ and its node group takes the board's own name. Picked again, it folds live from 
 """
 
 import math
+import traceback
 
 import bmesh
 import bpy
@@ -38,13 +39,16 @@ GRIPS = "KiLeidoscope bends"  # in the scene, not the board's collection: the ha
 GRIP_REACH_PX = 8  # a click this close to a handle's circle selects it
 GROUP = "KLS_Fold"
 REALIZE = "KLS_Realize"
+BEND_GROUP = "KLS_FoldBend_v1"  # one straight bend's folding, used once per bend in GROUP
 SETTLE_S = 0.4  # after a live edit, before the copies are baked again
+STRIP_SLACK_M = 1e-6  # a face this near a bend's strip is cut with it
 LIMIT_MARGIN_M = 0.3e-3  # a cut limited to a dome's finger reaches this far past it
 MOVED_TOLERANCE = 1e-5  # a folded part's matrix changed more than this: moved by a live edit
 
 _baked = {"plan": None, "stale": False, "planes": [], "body": (0.0, 0.0)}
 # keyed: the plan the fold animation was keyed for; render: the scene's frame settings before it was keyed
-_state = {"busy": False, "angles": [], "keyed": None, "render": None}
+# failed: why the board could not be folded ("": it could), until flex mode or the board changes
+_state = {"busy": False, "angles": [], "keyed": None, "render": None, "failed": ""}
 _variants = {}  # material name -> its flex variant's name, made once per bake
 _planned = {}  # the last fold plan, with the report and frame it was made for
 
@@ -52,7 +56,7 @@ _planned = {}  # the last fold plan, with the report and frame it was made for
 def _forget():
     """Start over: the Blender data remembered here is gone (a file loaded, the add-on off)."""
     _baked.update(plan=None, stale=False, planes=[], body=(0.0, 0.0))
-    _state.update(busy=False, angles=[], keyed=None, render=None)
+    _state.update(busy=False, angles=[], keyed=None, render=None, failed="")
     _variants.clear()
     _planned.clear()
 
@@ -99,12 +103,37 @@ def folded() -> bool:
     return any(abs(angle) > foldmath.MIN_ANGLE for angle in angles)
 
 
+def failed() -> str:
+    """Why the picked board could not be folded, for the panel, or ""."""
+    return _state["failed"]
+
+
+def _give_up(exc):
+    """Folding failed (a very large board can need more memory than there is): the board flat
+    again, whole, with its parts on it, and the reason for the panel. Not tried again until
+    flex mode is switched or the board changes (`invalidate`)."""
+    log("fold: " + "".join(traceback.format_exception(exc)).rstrip())
+    reason = "not enough memory" if isinstance(exc, MemoryError) else f"{type(exc).__name__}: {exc}"
+    _state["failed"] = f"This board could not be folded ({reason}). It is shown flat. To try again, switch Enable off and on"
+    grips = _grips()
+    for grip in grips:
+        grip.rotation_euler.z = 0.0
+    _state["angles"] = [0.0] * len(grips)
+    clear()
+    _place_parts(None, None)
+    boardprops.put(bpy.context.scene, "kileido_fold", 0.0)
+
+
 def set_progress(progress):
     """The panel's Fold slider: 0 the flat board, 1 every bend at KiCad's angle, the steps
     one after another in between. It turns the bends' handles; they fold the board. A parked
     board's handles are the picked board's now: it folds by its slider once picked again."""
     plan = _plan()
     if plan is None or _dormant():
+        return
+    if _state["failed"]:
+        if progress:
+            boardprops.put(bpy.context.scene, "kileido_fold", 0.0)
         return
     if keyed():  # the animation's keys turn the handles: move along the timeline instead
         scene = bpy.context.scene
@@ -128,7 +157,7 @@ def refresh():
         _refold_parked()
         return
     plan = _plan()
-    if plan is None or _state["busy"]:
+    if plan is None or _state["busy"] or _state["failed"]:
         return
     _state["busy"] = True
     turned = False
@@ -148,6 +177,8 @@ def refresh():
         _place_grips(plan, angles)
         turned = handles != _state["angles"]
         _state["angles"] = handles
+    except Exception as exc:
+        _give_up(exc)
     finally:
         _state["busy"] = False
     if turned:
@@ -172,7 +203,7 @@ def invalidate():
     parked board's change folds in once it is picked again (it is baked then)."""
     if _dormant():
         return
-    _baked["stale"] = True
+    _baked["stale"], _state["failed"] = True, ""
     if bpy.app.timers.is_registered(_settled):
         bpy.app.timers.unregister(_settled)
     bpy.app.timers.register(_settled, first_interval=SETTLE_S)
@@ -565,7 +596,7 @@ def bake(plan):
     collection.hide_select = True  # like the board's own groups (apply.lock_selection)
     board.collection.children.link(collection)
     group = _fold_group(plan)
-    planes = foldmath.cut_planes(plan)
+    planes = foldmath.cuts(plan)
     _baked.update(planes=planes, body=_body_range())
     count = sum(_bake_object(original, plan, collection) for original in _originals())
     for index, stiffener in enumerate(board.flex.get("stiffeners", ())):
@@ -575,7 +606,7 @@ def bake(plan):
             _link(collection, group, _tagged(mesh, read_coordinates(mesh).astype(np.float64), plan),
                   f"KLS stiffener {index + 1}", "")
     _baked["plan"], _baked["stale"] = plan, False
-    log(f"fold: {count} folded copies, {len(plan.bends)} bends, {len(planes)} cuts")
+    log(f"fold: {count} folded copies, {len(plan.bends)} bends, {sum(len(some) for some, _ in planes)} cuts")
     check_steps(plan)
 
 
@@ -676,6 +707,8 @@ def refresh_highlights():
         angles = foldmath.bend_angles(plan, [grip.rotation_euler.z for grip in _grips()])
         _show_folded()
         _place_parts(plan if any(abs(a) > foldmath.MIN_ANGLE for a in angles) else None, angles)
+    except Exception as exc:
+        _give_up(exc)
     finally:
         _state["busy"] = False
 
@@ -792,9 +825,7 @@ def _parents(plan):
 def _strip_ring(bend):
     if bend.area is not None:  # drawn as its area: that is where it curves
         return bend.area
-    half, ends = bend.width / 2, bend.length / 2 + bend.width
-    corners = [(u, v) for u, v in ((-ends, -half), (ends, -half), (ends, half), (-ends, half))]
-    return np.array([bend.origin[:2] + u * bend.axis[:2] + v * bend.normal[:2] for u, v in corners])
+    return foldmath.strip_ring(bend)
 
 
 def _tagged(mesh, flat, plan):
@@ -960,11 +991,15 @@ def _stiffener_mesh(stiffener, plan):
     return mesh
 
 
-def _cut(mesh, planes):
-    """Cut the world-space `mesh` along every plane."""
+def _cut(mesh, cuts):
+    """Cut the world-space `mesh` along every plane of `cuts` (foldmath.cuts)."""
     work = bmesh.new()
-    work.from_mesh(mesh)
-    for point, normal, *limit in planes:
+    strips = [(planes, ring) for planes, ring in cuts if ring is not None]
+    if strips and len(mesh.polygons):
+        _cut_strips(work, mesh, strips)
+    else:
+        work.from_mesh(mesh)
+    for point, normal, *limit in (plane for planes, ring in cuts if ring is None for plane in planes):
         faces = work.faces[:]
         if limit:  # only the faces reaching into that ring (or a little past it), however large
             work.verts.index_update()
@@ -979,6 +1014,54 @@ def _cut(mesh, planes):
             bmesh.ops.bisect_plane(work, geom=geometry, dist=1e-9, plane_co=Vector(point), plane_no=Vector(normal))
     work.to_mesh(mesh)
     work.free()
+
+
+def _cut_strips(work, mesh, strips):
+    """`mesh` into the empty bmesh `work`, each strip's planes cutting only the faces that
+    reach into it: `strips` [(planes, the strip's ring)]. A face in several strips (the
+    board's own, large) is cut for each, its pieces followed by the number it carries."""
+    count = len(mesh.polygons)
+    corner = np.empty(len(mesh.loops), np.int32)
+    mesh.loops.foreach_get("vertex_index", corner)
+    starts = np.empty(count, np.int32)
+    mesh.polygons.foreach_get("loop_start", starts)
+    xy = read_coordinates(mesh)[:, :2].astype(np.float64)
+    reaching = []  # per strip: the faces whose extent, in the strip's own directions, meets it
+    for _, ring in strips:
+        found = np.ones(count, bool)
+        for edge in (ring[1] - ring[0], ring[3] - ring[0]):
+            along = edge / np.hypot(*edge)
+            at = (xy @ along)[corner]
+            low, high = sorted((float(ring[0] @ along), float(ring[2] @ along)))
+            found &= (np.maximum.reduceat(at, starts) >= low - STRIP_SLACK_M) & \
+                (np.minimum.reduceat(at, starts) <= high + STRIP_SLACK_M)
+        reaching.append(np.flatnonzero(found))
+    shared = np.bincount(np.concatenate(reaching), minlength=count) > 1
+    work.from_mesh(mesh)
+    number = work.faces.layers.int.new("kls_cut_number")  # a face's pieces keep it
+    work.faces.ensure_lookup_table()
+    work.faces.index_update()
+    pieces = {}
+    for index in np.flatnonzero(shared).tolist():
+        face = work.faces[index]
+        face[number] = index + 1
+        pieces[index + 1] = [face]
+    whole = [[work.faces[index] for index in faces[~shared[faces]].tolist()] for faces in reaching]
+    for (planes, _), faces, own in zip(strips, reaching, whole):
+        faces = own + [piece for index in faces[shared[faces]].tolist() for piece in pieces[index + 1]]
+        if not faces:
+            continue
+        verts, edges = {vert for face in faces for vert in face.verts}, {edge for face in faces for edge in face.edges}
+        geometry = [*verts, *edges, *faces]
+        for point, normal in planes:
+            geometry = bmesh.ops.bisect_plane(work, geom=geometry, dist=1e-9, plane_co=Vector(point),
+                                              plane_no=Vector(normal))["geom"]
+        cut = {}
+        for item in geometry:
+            if isinstance(item, bmesh.types.BMFace) and item[number]:
+                cut.setdefault(item[number], []).append(item)
+        pieces.update(cut)
+    work.faces.layers.int.remove(number)
 
 
 def _attribute(mesh, name, kind, field, values):
@@ -1379,8 +1462,14 @@ def _fold_group(plan):
                                   current, flat)
             continue
         hangs = build.math("FLOORED_MODULO", build.math("FLOOR", build.math("DIVIDE", mask, float(2 ** bit))), 2.0)
-        current = _bend_nodes(build, frame, bend.width, angle, hangs, build.math("COMPARE", zone, float(index), 0.5),
-                              current, flat)
+        folding = group.nodes.new("GeometryNodeGroup")
+        folding.node_tree = _bend_group()
+        for name, value in (("Origin", _floats(bend.origin)), ("Axis", _floats(bend.axis)), ("Normal", _floats(bend.normal)),
+                            ("Width", float(bend.width)), ("Angle", angle), ("Hangs", hangs),
+                            ("In Strip", build.math("COMPARE", zone, float(index), 0.5)), ("Current", current),
+                            ("Flat", flat)):
+            build._feed(folding.inputs[name], value)
+        current = folding.outputs["Position"]
     store = group.nodes.new("GeometryNodeStoreNamedAttribute")  # the flat normal, for the shaders
     store.data_type, store.domain = "FLOAT_VECTOR", "FACE"
     store.inputs["Name"].default_value = "kls_flat_normal"
@@ -1390,6 +1479,25 @@ def _fold_group(plan):
     group.links.new(store.outputs[0], place.inputs["Geometry"])
     group.links.new(current, place.inputs["Position"])
     group.links.new(place.outputs[0], out.inputs[0])
+    return group
+
+
+def _bend_group():
+    """BEND_GROUP: `_bend_nodes` as a node group of its own. Written out for each of forty
+    bends, the fold took half a minute to build."""
+    group = bpy.data.node_groups.get(BEND_GROUP)
+    if group is not None:
+        return group
+    group = bpy.data.node_groups.new(BEND_GROUP, "GeometryNodeTree")
+    for name, kind in (("Origin", "Vector"), ("Axis", "Vector"), ("Normal", "Vector"), ("Width", "Float"),
+                       ("Angle", "Float"), ("Hangs", "Float"), ("In Strip", "Float"), ("Current", "Vector"),
+                       ("Flat", "Vector")):
+        group.interface.new_socket(name=name, in_out="INPUT", socket_type=f"NodeSocket{kind}")
+    group.interface.new_socket(name="Position", in_out="OUTPUT", socket_type="NodeSocketVector")
+    get = group.nodes.new("NodeGroupInput").outputs
+    out = group.nodes.new("NodeGroupOutput")
+    group.links.new(_bend_nodes(_Nodes(group), (get["Origin"], get["Axis"], get["Normal"]), get["Width"], get["Angle"],
+                                get["Hangs"], get["In Strip"], get["Current"], get["Flat"]), out.inputs["Position"])
     return group
 
 

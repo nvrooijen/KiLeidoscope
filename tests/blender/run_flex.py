@@ -585,6 +585,62 @@ def check_ribbon(scene):
     scene.kileido_fold = 0.0
 
 
+def check_strips_only(scene):
+    """A bend cuts the faces in its strip, not the whole board; every point in the strip is on one."""
+    outline = fold._folded_collection().objects["KLS folded outline"].data
+    flat = np.empty(len(outline.vertices) * 3, np.float32)
+    outline.attributes["kls_flat"].data.foreach_get("vector", flat)
+    flat = flat.reshape(-1, 3)
+    plan = fold._plan()
+    bend = next(b for b in plan.bends if b.kind == "bend" and not b.local)
+    across = (flat - bend.origin) @ bend.normal
+    along = (flat - bend.origin) @ bend.axis
+    strip = (np.abs(across) < bend.width / 2 + 1e-6) & (np.abs(along) < bend.length / 2 + bend.width)
+    assert len(np.unique(np.round(across[strip] / bend.width, 3))) >= 7, "the strip is not cut"
+    planes = foldmath.cut_planes(plan)
+    whole = bpy.data.meshes.new("whole")
+    whole.from_pydata([(x, y, 0.0) for y in np.linspace(-0.1, 0.1, 21) for x in np.linspace(-0.1, 0.1, 21)], [],
+                      [(r * 21 + c, r * 21 + c + 1, (r + 1) * 21 + c + 1, (r + 1) * 21 + c) for r in range(20) for c in range(20)])
+    everywhere = whole.copy()
+    fold._cut(whole, [cut for cut in foldmath.cuts(plan) if cut[1] is not None])
+    fold._cut(everywhere, [([plane for plane in planes if len(plane) == 2], None)])
+    assert 400 < len(whole.polygons) < len(everywhere.polygons), (len(whole.polygons), len(everywhere.polygons))
+    assert abs(sum(polygon.area for polygon in whole.polygons) - 0.04) < 1e-7
+    for mesh in (whole, everywhere):
+        bpy.data.meshes.remove(mesh)
+
+
+def check_failure(scene):
+    """Folding runs out of memory: the board flat and whole again, the panel says why, and it is
+    tried again once flex mode is switched off and on."""
+    scene.kileido_fold = 0.0
+    fold.refresh()
+    flat = {obj.name: np.array(obj.matrix_world) for obj in fold._parts()}
+    fold._baked["stale"] = True
+    real = foldmath.tags
+
+    def tags(*_):
+        raise MemoryError("Unable to allocate 4.10 GiB")
+
+    foldmath.tags = tags
+    try:
+        scene.kileido_fold = 0.5
+        assert "not enough memory" in fold.failed() and scene.kileido_fold == 0.0 and fold._folded_collection() is None
+        assert not any(obj.get("kls_hidden_by_fold") for obj in state.board.collection.all_objects)
+        assert all(np.allclose(np.array(obj.matrix_world), flat[obj.name]) for obj in fold._parts())
+        assert any(kind == "label" and text.startswith("This board could not") and icon == "ERROR"
+                   for kind, text, icon in drawn(scene)), drawn(scene)
+        scene.kileido_fold = 0.5  # not tried again by the slider
+        assert scene.kileido_fold == 0.0
+    finally:
+        foldmath.tags = real
+    scene.kileido_flex = False
+    fold._settled()
+    scene.kileido_flex = True
+    scene.kileido_fold = 0.5
+    assert not fold.failed() and fold.folded() and fold._folded_collection() is not None
+
+
 def check_switch(scene):
     """Flex mode is off until its column's Enable: no folded copy, no handles, the tab unlit;
     on, the tab lights and the board folds. IMS and Flex are never on together."""
@@ -642,6 +698,8 @@ def main():
         texts = [text for _, text, _ in drawn(scene)]
         assert "Dynamic flex needs 150× or more" in texts and any("dynamic flex needs" in t for t in texts), texts
         check_fold(scene)
+        check_strips_only(scene)
+        check_failure(scene)
         check_twist(scene)
         check_ribbon(scene)
         check_cone(scene)
