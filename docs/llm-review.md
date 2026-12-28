@@ -66,12 +66,12 @@ The tool works with your favorite LLM, and filters out some of your privacy-sens
 
 The prompt box sits at the top of the LLM column.
 
-**Which checks.** The prompt asks the LLM for a list of named checks, 65 in all, in ten groups: return paths and planes, decoupling, switching regulators, DC and current, high speed, differential pairs, connectors and EMC, analog and clocks, thermal, fabrication. The **Checks** fold lists them by group; a click on a check ticks or unticks it. Three presets:
+**Which checks.** The prompt asks the LLM for a list of named checks, 72 in all, in eleven groups: placement, return paths and planes, decoupling, switching regulators, DC and current, high speed, differential pairs, connectors and EMC, analog and clocks, thermal, fabrication. The **Checks** fold lists them by group; a click on a check ticks or unticks it. Three presets:
 
 | Preset | Ticks |
 | --- | --- |
 | **Quick** | Three checks for a short review: a signal crossing a plane gap, a layer change without a return via, a decoupling cap far from its pin. |
-| **Measured** | The 34 checks KiLeidoscope can measure, so every finding gets a verdict from the board. The default. |
+| **Measured** | The 40 checks KiLeidoscope can measure, so every finding gets a verdict from the board. The default. |
 | **All** | Every check. A long review: the LLM takes much longer, and the checks nothing measures come back *unchecked*. |
 
 A check KiLeidoscope cannot measure says *unchecked* beside its name in the list.
@@ -100,10 +100,10 @@ The copy is the board as KiCad has it at that moment, unsaved edits included, wi
 Under **Copy prompt** the column follows the review:
 
 - *Waiting for the LLM… prompt copied 2 min ago* until the LLM starts.
-- *Run 12: check 30 of 65 — plane.edge_run*, with a bar and the LLM's own note of what it is doing, if it keeps the small progress file the request asks for (it is optional, to spare tokens).
+- *Run 12: check 30 of 72 — plane.edge_run*, with a bar and the LLM's own note of what it is doing, if it keeps the small progress file the request asks for (it is optional, to spare tokens).
 - *No update for 6 min — the LLM may have stalled or be waiting for your approval* when nothing has changed for a while. Agent tools often stop to ask before writing a file: look at the tool.
 
-How long a review takes depends on the LLM, the tool and the board: a full review with all 65 checks can take a good while, the three quick checks much less. The answer lands in the column the moment the file is written.
+How long a review takes depends on the LLM, the tool and the board: a full review with all 72 checks can take a good while, the three quick checks much less. The answer lands in the column the moment the file is written.
 
 ## The list
 
@@ -223,7 +223,7 @@ Deleting the folder is safe: you lose the marks and the old runs, nothing else.
 ## Known limitations
 
 - **The LLM needs file access.** A plain chat cannot write the answer file. Paste the answer into the file by hand if you must; the run id and stamp in it still have to match.
-- **Only what is measurable gets a verdict.** 31 of the 65 checks have no measuring tool yet (differential pair geometry, decoupling loops, thermal and copper balance among them); their findings come back unchecked.
+- **Only what is measurable gets a verdict.** 32 of the 72 checks have no measuring tool yet (differential pair geometry, decoupling loops, thermal and copper balance among them); their findings come back unchecked.
 - **Track stubs are not measured**, only via stubs. A test-pad branch on a clock is the LLM's to spot and highlight.
 - **One drawing at a time**, as in the DRC column. At most 300 findings and 20 per check.
 - **The LLM varies.** Two reviews of the same board agree on most findings, not all. Run it twice if a result matters.

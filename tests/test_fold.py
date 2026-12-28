@@ -130,6 +130,32 @@ def test_the_flex_is_thin_and_ramps_down_from_the_rigid_board():
     assert thinned[7] == pytest.approx(high)  # the flex's own board edge is thin too
 
 
+def test_a_flex_of_outer_copper_keeps_it_under_the_coverlay():
+    """A flex-only board (its copper F.Cu and B.Cu): the body is the polyimide between the
+    copper, the copper keeps its height on it, each mask becomes that side's coverlay, and
+    silkscreen lies outside the coverlay."""
+    heights, thickness = {"F.Cu": 86e-6, "B.Cu": 0.0}, {"F.Cu": 18e-6, "B.Cu": 18e-6}
+    span = foldmath.flex_span(["F.Cu", "B.Cu"], heights, thickness)
+    assert span == pytest.approx((0.0, 86e-6))
+    core = foldmath.flex_core(["F.Cu", "B.Cu"], span, 50e-6, thickness)
+    assert core == pytest.approx((18e-6, 68e-6))
+    plan, _ = make_plan(*bend(42, "90° R2"))
+    plan = plan._replace(z_range=(-50e-6, 136e-6), core=core, z_mid=43e-6)
+    body = (20e-6, 66e-6)  # as drawn: the laminate between the copper sheets
+
+    def squeeze(z, kind="board"):
+        return foldmath.squeeze(np.array(z), plan, body, kind)
+
+    assert squeeze([20e-6, 66e-6]) == pytest.approx([18e-6, 68e-6])  # the body onto the core
+    assert squeeze([0.0, 18e-6, 68e-6, 86e-6]) == pytest.approx([-2e-6, 16e-6, 70e-6, 88e-6])
+    assert squeeze([8e-6, 14e-6], "bottom coverlay") == pytest.approx([-50e-6, 18e-6])
+    assert squeeze([72e-6, 78e-6], "top coverlay") == pytest.approx([68e-6, 136e-6])
+    assert squeeze([5e-6, 5e-6], "bottom coverlay") == pytest.approx([-50e-6, -50e-6])  # no thickness
+    assert squeeze([-30e-6], "film") == pytest.approx([-100e-6])
+    inner = foldmath.flex_core(["In1.Cu", "In2.Cu"], (0.614e-3, 0.7e-3), 50e-6, THICKNESS)
+    assert inner == pytest.approx((0.614e-3 - 50e-6, 0.7e-3 + 50e-6))  # inner flex: the body is all of it
+
+
 def test_cut_planes_cross_each_strip_and_line_the_transitions():
     plan, _ = make_plan(*bend(42, "90° R2"))
     planes = foldmath.cut_planes(plan)
@@ -303,3 +329,47 @@ def test_strips_that_share_board_otherwise_are_a_problem():
     assert [p["message"] for p in report["problems"]] == [
         "Bend 1 and bend 2 share board: their curves overlap, and flex mode folds each on its own. Move them "
         "apart or make the curves shorter; a bend and a twist across the same tail fold together"]
+
+
+def test_a_large_board_is_compared_in_blocks_with_the_same_result(monkeypatch):
+    random = np.random.default_rng(1)
+    points = random.uniform(-1, 1, (500, 2))
+    around = np.linspace(0, 2 * math.pi, 60, endpoint=False)
+    ring = np.stack((np.cos(around), np.sin(around)), axis=1) * random.uniform(0.4, 0.9, (60, 1))
+    edges = foldmath._ring_segments(ring)
+    distance, within = foldmath.edge_distance(points, edges), foldmath.inside(points, ring)
+    largest = []
+    norm = np.linalg.norm
+    monkeypatch.setattr(foldmath, "PAIRS_AT_ONCE", 700)  # 11 points at a time
+    monkeypatch.setattr(np.linalg, "norm", lambda values, **kwargs: largest.append(values.size) or norm(values, **kwargs))
+    assert np.array_equal(foldmath.edge_distance(points, edges), distance)
+    assert np.array_equal(foldmath.inside(points, ring), within)
+    assert max(largest) <= 2 * 700
+
+
+@pytest.mark.parametrize("on_a_grid", [False, True])
+def test_points_by_height_answer_as_every_pair_does(monkeypatch, on_a_grid):
+    """On a grid many points lie on corners, on edges and level with them."""
+    random = np.random.default_rng(3)
+    around = np.linspace(0, 2 * math.pi, 40, endpoint=False)
+    ring = np.stack((np.cos(around), np.sin(around)), axis=1) * random.uniform(0.3, 1.0, (40, 1))
+    points = random.uniform(-1.1, 1.1, (3000, 2))
+    if on_a_grid:
+        ring, points = np.round(ring, 1), np.round(points, 1)
+    points = np.vstack((points, ring, (ring + np.roll(ring, -1, axis=0)) / 2))
+    edges = foldmath._ring_segments(ring)
+    within, distance = foldmath.inside(points, ring), foldmath.edge_distance(points, edges)
+    assert np.array_equal(foldmath._inside_by_height(points, ring), within)
+    for reach in (1e-7, 0.05):
+        assert np.array_equal(foldmath.near_edges(points, edges, reach), distance < reach)
+    assert not foldmath.near_edges(points, edges[:0], 1.0).any()
+
+
+def test_a_bend_cuts_only_the_faces_in_its_strip():
+    plan, _ = make_plan(*bend(42, "90° R2"))
+    (planes, ring), (edges, everywhere) = foldmath.cuts(plan)
+    assert len(planes) == 10 and len(edges) == 2 * 3 and everywhere is None
+    folded = plan.bends[0]
+    assert np.ptp((ring - folded.origin[:2]) @ folded.normal[:2]) == pytest.approx(folded.width)
+    assert np.ptp((ring - folded.origin[:2]) @ folded.axis[:2]) == pytest.approx(folded.length + 2 * folded.width)
+    assert [len(plane) for plane in foldmath.cut_planes(plan)] == [2] * 16

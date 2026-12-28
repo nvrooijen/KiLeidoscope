@@ -282,6 +282,31 @@ def test_vias_and_parts_on_bends():
     assert [f.group for f in findings] == ["Vias on bend 2", "Parts on bend 1"]
 
 
+def test_a_turned_part_is_measured_in_its_own_box():
+    """KiCad's box round a part turned by 30 degrees is far larger than the part."""
+    turn = math.radians(30)
+    cos, sin = math.cos(turn), math.sin(turn)
+
+    def part(x, long=6.0, wide=1.0):  # its pads are its ends; KiCad's box is straight on the board
+        w, h = long * cos + wide * sin, long * sin + wide * cos
+        ring = mm(*((x + u * cos + v * sin, 15 - u * sin + v * cos)
+                    for u, v in ((-long / 2, -wide / 2), (long / 2, -wide / 2), (long / 2, wide / 2), (-long / 2, wide / 2))))
+        return (model.Footprint("fp", "R1", mm((x, 15))[0], turn, "top", (),
+                                bbox_nm=tuple(round(v * MM) for v in (x - w / 2, 15 - h / 2, w, h))),
+                model.Pad("pad", "fp", "1", "", mm((x, 15))[0], None, {"F.Cu": ((ring,),)}))
+
+    footprint, pad = part(50)
+    corners = flex_checks._part_box(footprint, [pad])
+    for corner, there in zip(sorted(corners), sorted(pad.polygons["F.Cu"][0][0])):
+        assert corner == pytest.approx(there, abs=2)
+    straight = model.Footprint("fp", "R1", (0, 0), math.pi / 2, "top", (), bbox_nm=(1, 2, 30, 40))
+    assert flex_checks._part_box(straight, [pad]) == ((1, 2), (31, 2), (31, 42), (1, 42))
+    assert flex_checks._part_box(footprint, []) == ((footprint.bbox_nm[0], footprint.bbox_nm[1]),
+                                                    (sum(footprint.bbox_nm[::2]), footprint.bbox_nm[1]),
+                                                    (sum(footprint.bbox_nm[::2]), sum(footprint.bbox_nm[1::2])),
+                                                    (footprint.bbox_nm[0], sum(footprint.bbox_nm[1::2])))
+
+
 def test_copper_on_layers_the_flex_does_not_have():
     through = model.Via("v3", "SIG4", mm((50, 20))[0], 600_000, 300_000, "F.Cu", "B.Cu")
     pour = model.ZoneFill("z1", "GND", "B.Cu", ((rect(28, 9, 33, 12),),))

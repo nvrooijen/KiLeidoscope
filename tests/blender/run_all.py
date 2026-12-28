@@ -8,6 +8,7 @@ from pathlib import Path
 
 import bpy
 import numpy as np
+from mathutils import Vector
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,7 +16,7 @@ sys.path.insert(0, str(ROOT / "blender_addon"))
 sys.path.insert(0, str(ROOT))
 import kileido  # noqa: E402
 from kileido import (apply, components, dump, focus, footprints, highlight, holes, materials, nodes,  # noqa: E402
-                     placement, state, transform)
+                     placement, solder, state, transform)
 from kileido_bridge.model import snapshot_from_jsonable  # noqa: E402  (no kipy import)
 from kileido_bridge.protocol import snapshot_frames  # noqa: E402
 
@@ -84,7 +85,7 @@ def main():
     studio = next(child for child in bpy.context.scene.collection.children if child.get("kls_studio_lights"))
     assert studio.hide_select and all(obj.type == "LIGHT" and obj.visible_get() for obj in studio.objects)
     assert all(name in bpy.data.node_groups for name in ("KLS_Tracks_v5", "KLS_Fill_v4", "KLS_FillSingle_v4",
-                                                      "KLS_Drills_v2", "KLS_Vias_v14", "KLS_ViaRings_v1", "KLS_Board_v3"))
+                                                      "KLS_Drills_v3", "KLS_Vias_v16", "KLS_ViaRings_v1", "KLS_Board_v3"))
 
     top = collection.all_objects["KLS F.Cu tracks"]
     bottom = collection.all_objects["KLS B.Cu tracks"]
@@ -462,6 +463,31 @@ def main():
         state.board.appearance["via_rules"] = [0, 0, 0, 0, 0, 0, 1, 1]  # filled and capped (type VII)
         apply.refresh_protection()
         assert via_alpha() == 0.0
+        # A capped via's land stands proud of the copper, but not in a pad (user report: caps came through
+        # the solder of the pads they lie in): there it ends under the pad's face, whichever moves
+        def reach():  # how far out the first via reaches on top, and its flush flag
+            bpy.context.view_layer.update()
+            found = []
+            for instance in bpy.context.evaluated_depsgraph_get().object_instances:
+                if instance.is_instance and instance.parent and instance.parent.original == via_obj:
+                    corners = np.array([instance.matrix_world @ Vector(corner) for corner in instance.object.bound_box])
+                    if np.hypot(*(corners[:, :2].mean(axis=0) - via_xy)) < 1e-5:
+                        found.append(corners[:, 2].max())
+            return max(found) - state.board.heights["F.Cu"], via_obj.data.attributes["flush_top"].data[0].value
+
+        pads_obj = collection.all_objects["KLS F.Cu pads"]
+        proud, flag = reach()
+        assert flag == 0.0 and abs(proud - 23e-6) < 1e-6, (proud, flag)
+        around, real = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * 0.5e-3 + via_xy, solder.pad_rings(pads_obj)
+        rings_were, solder._rings = solder._rings, lambda obj: [("pad", around, False)] if obj == pads_obj else []
+        try:
+            apply.refresh_flush()
+            proud, flag = reach()
+            assert flag == 1.0 and 0.0 < proud < 2e-6, (proud, flag)  # under the pads' face, 2 um out
+        finally:
+            solder._rings = rings_were
+        apply.refresh_flush()
+        assert reach()[1] == 0.0 and real.keys() == solder.pad_rings(pads_obj).keys()
         del state.board.appearance["via_rules"]
         scene.kileido_max_tent_mm = 0.3
         apply.refresh_protection()

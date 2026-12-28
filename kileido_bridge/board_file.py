@@ -206,7 +206,7 @@ def snapshot(data: dict, text: str = "") -> model.BoardSnapshot:
                         _point(p["drill"]) if p["drill"] is not None else None,
                         {layer: _polygons(polygons) for layer, polygons in p["polygons"].items()},
                         p["drill_shape"], float(p["drill_angle_rad"]), p["pin_name"], p["pin_type"],
-                        float(p["die_delay_ps"])) for p in data["pads"]),
+                        float(p["die_delay_ps"]), bool(p.get("npth", False))) for p in data["pads"]),
         tuple(model.Footprint(f["id"], f["reference"], _point(f["pos"]), float(f["rotation_rad"]), f["side"],
                               tuple(f["model_paths"]), tuple(int(v) for v in f["bbox_nm"]),
                               tuple(f["model_visible"]), f["dnp"], f["value"], f["lib_id"],

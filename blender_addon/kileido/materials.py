@@ -836,11 +836,13 @@ def coverlay_variant(mask, choice="AMBER"):
                   and node.inputs[1].links[0].from_node.type == "BSDF_TRANSPARENT"
                   and node.inputs[0].is_linked), None)
     if sheet is not None:  # the film is see-through where the mask is solid
+        coverage = sheet.inputs[0].links[0].from_socket
         film = tree.nodes.new("ShaderNodeMath")
         film.operation = "MULTIPLY"
-        tree.links.new(sheet.inputs[0].links[0].from_socket, film.inputs[0])
+        tree.links.new(coverage, film.inputs[0])
         film.inputs[1].default_value = alpha
         tree.links.new(film.outputs[0], sheet.inputs[0])
+        holes._clear_where_open(tree, sheet, coverage)  # the pads lie in it: its openings show them untinted
     paint(variant, color)
     _tint_see_through(variant, color, tint)
     return variant

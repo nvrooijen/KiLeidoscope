@@ -8,7 +8,7 @@ from kileido_bridge.checks import CATALOGUE, GROUPS, by_id
 
 def test_ids_are_unique_and_pass_the_findings_check_rule():
     ids = [check.id for check in CATALOGUE]
-    assert len(ids) == len(set(ids)) == 66
+    assert len(ids) == len(set(ids)) == 72
     for check in CATALOGUE:
         assert findings._CHECK.fullmatch(check.id), check.id
         group, dot, name = check.id.partition(".")
@@ -94,6 +94,18 @@ def test_checks_draw_with_their_measuring_tool_first():
     assert by_id(["hs.stub"])[0].values == ("stub_mm", "length_mm")
 
 
+def test_placement_comes_first_and_every_check_of_it_is_measured():
+    """Asked before any track check, and in the default selection (Measured)."""
+    placement = [check for check in CATALOGUE if check.group == "placement"]
+    assert GROUPS[0] == "placement" and list(CATALOGUE[:len(placement)]) == placement
+    for check in placement:
+        assert check.draws[0] == "distance" and "distance" in check.instruction, check.id
+        assert findings.measurable(check.draws, check.values), check.id
+    assert "both sides" in by_id("placement.mixed_groups")[0].instruction
+    assert "Look through the board" in by_id("placement.opposite_noisy")[0].instruction
+    assert "not by the board's average" in by_id("plane.local_voids")[0].instruction
+
+
 def test_by_id_keeps_catalogue_order_and_drops_unknown_ids():
     found = by_id(["decap.distance", "nope.x", "plane.gap_crossing", "decap.distance"])
     assert [check.id for check in found] == ["plane.gap_crossing", "decap.distance"]
@@ -110,7 +122,8 @@ def test_rules_are_the_bridges_and_sit_on_the_pair_checks():
         for rule in check.rules:
             by_rule.setdefault(rule, []).append(check.id)
     assert by_rule == {
-        "decap_pair": ["decap.distance", "decap.long_return", "decap.via_first", "decap.shared_via", "power.boot_cap_far"],
-        "same_net": ["hs.termination_far", "emc.esd_far", "analog.crystal"],
+        "decap_pair": ["placement.converter_caps", "decap.distance", "decap.long_return", "decap.via_first",
+                       "decap.shared_via", "power.boot_cap_far"],
+        "same_net": ["placement.analog_filter_far", "hs.termination_far", "emc.esd_far", "analog.crystal"],
         "signal_via": ["plane.layer_change_no_return"],
         "diff_pair": ["dp.skew", "dp.uncoupled", "dp.gap_change", "dp.via_asymmetry", "dp.ref_change", "dp.outer_layer"]}

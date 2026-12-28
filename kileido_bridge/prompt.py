@@ -316,6 +316,8 @@ Answer file: {findings_path}
   goes in "clean": a clean check is a result, shown as checked, nothing found.
   One you could not do goes in "skipped" with the reason, instead of a guess.
   A finding is for a problem: never one per check to show work.
+- In the note of a clean check, give the worst value you measured and where. An
+  average over the board or a look at one side is not enough to call it clean.
 - What a pin does comes from the board: its pin name and pin type (the pad's
   "pin" and "pin_type" in the digest) and the net it is on. Never from memory
   of the part's pinout: packages differ. A pad without a pin name is unknown.

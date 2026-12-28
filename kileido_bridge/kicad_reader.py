@@ -22,7 +22,7 @@ from kipy import board as kipy_board
 from kipy import board_types as kipy_board_types
 from kipy.board_types import BoardItem, Field
 from kipy.proto.board.board_pb2 import BoardStackupLayerType
-from kipy.proto.board.board_types_pb2 import BoardLayer, DrillShape, PadStackShape, PadStackType
+from kipy.proto.board.board_types_pb2 import BoardLayer, DrillShape, PadStackShape, PadStackType, PadType
 from kipy.proto.common import ApiStatusCode, commands
 from kipy.proto.common.types import KIID
 from kipy.proto.common.types.base_types_pb2 import ElectricalPinType
@@ -646,7 +646,8 @@ def _convert_pad(item, shapes: dict[str, dict[str, tuple[model.Polygon, ...]]]) 
     return model.Pad(item.id.value, "", item.number, item.net.name, _point(item.position),
                      diameter if diameter != (0, 0) else None, dict(shapes.get(item.id.value, {})),
                      _DRILL_SHAPES.get(item.padstack.drill.shape), float(item.padstack.angle.to_radians()),
-                     *_symbol_pin(item), _die_delay(item))
+                     *_symbol_pin(item), _die_delay(item),
+                     npth=getattr(item, "pad_type", None) == PadType.PT_NPTH)  # unplated, even with a copper ring
 
 
 def _symbol_pin(item) -> tuple[str, str]:

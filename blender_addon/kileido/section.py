@@ -372,7 +372,8 @@ def _via_parts(line, vias, layers, copper, plating, cap_plating, tents, land_lif
     xy = np.asarray(vias["xy"], np.float64).reshape(-1, 2)
     near = np.abs(line.d(xy)) < np.maximum(vias["diameter"], vias["drill"]) / 2
     flag = {name: np.asarray(vias.get(name, np.zeros(len(xy))), bool).reshape(-1)
-            for name in ("core_top", "core_bottom", "fill_copper", "plug_ink", "capped", "tent_top", "tent_bottom")}
+            for name in ("core_top", "core_bottom", "fill_copper", "plug_ink", "capped", "tent_top", "tent_bottom",
+                         "flush_top", "flush_bottom")}
     ringed = vias.get("ringed")  # per via, the layers with an annular ring; else every layer
     for index in np.flatnonzero(near):
         top, bottom = vias["top"][index], vias["bottom"][index]
@@ -386,9 +387,10 @@ def _via_parts(line, vias, layers, copper, plating, cap_plating, tents, land_lif
         outer = [name for name in OUTER if name in ends]
         ringed_here = ringed[index] if ringed is not None else set(copper)
         pad = {name: land if name in ringed_here else EMPTY for name in outer}  # an outer end without a ring: none
-        # Each end's land; an outer one stands `land_lift` out of its copper, as in 3D.
-        reach = {name: (copper[name][0] - (land_lift if name == "B.Cu" else 0.0),
-                        copper[name][1] + (land_lift if name == "F.Cu" else 0.0)) for name in ends}
+        # Each end's land; an outer one stands `land_lift` out of its copper, as in 3D (in a pad: flat with it).
+        lift = {name: 0.0 if flag["flush_top" if name == "F.Cu" else "flush_bottom"][index] else land_lift for name in OUTER}
+        reach = {name: (copper[name][0] - (lift["B.Cu"] if name == "B.Cu" else 0.0),
+                        copper[name][1] + (lift["F.Cu"] if name == "F.Cu" else 0.0)) for name in ends}
         z0, z1 = min(r[0] for r in reach.values()), max(r[1] for r in reach.values())
         if (top == "F.Cu") != (bottom == "B.Cu"):  # blind: drilled down onto its inner land, which stays whole
             inner = bottom if top == "F.Cu" else top
@@ -408,8 +410,9 @@ def _via_parts(line, vias, layers, copper, plating, cap_plating, tents, land_lif
             face = copper[name][1] if sign > 0 else copper[name][0]
             tent = flag["tent_top" if sign > 0 else "tent_bottom"][index] and name in tents
             cover = land if len(pad[name]) else full  # without a ring: over the drill alone
-            for thickness, color, across in ((land_lift if len(pad[name]) else 0.0, None, land),
-                                             (cap_plating if capped else 0.0, None, cover),
+            proud = not flag["flush_top" if sign > 0 else "flush_bottom"][index]  # (in a pad: no cap on it)
+            for thickness, color, across in ((lift[name] if len(pad[name]) else 0.0, None, land),
+                                             (cap_plating if capped and proud else 0.0, None, cover),
                                              (*(tents[name] if tent else (0.0, None)), cover)):
                 if thickness > 0:
                     span = sorted((face, face + sign * thickness))
@@ -531,6 +534,7 @@ def cross_section(line, outline, layers, copper, bands, vias=None, pad_drills=No
     (`fill_copper`), solder mask ink in `plug_color` (`plug_ink`), else resin.
     `capped`: plated over at its outer ends: copper across the whole drill in the outer
     copper (the core ends under it), and `cap_plating` more over the land, outside it.
+    `flush_top`/`flush_bottom`: its land there lies in a pad: neither lift nor cap plating.
     `tent_top`/`tent_bottom`: the solder mask spans its drill there, drawn as a film over
     the land (outside any cap) from `tents` ({"F.Cu"/"B.Cu": (mask thickness, sRGB)}).
     `ringed`: per via, the set of layers with an annular ring (KiCad's "Annular rings",

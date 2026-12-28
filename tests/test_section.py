@@ -291,14 +291,14 @@ def test_milled_edges_find_copper_crossing_the_outline_and_skip_half_holes():
 ALL_LAYERS = {"F.Cu", "In1.Cu", "In2.Cu", "B.Cu"}
 
 
-def _through(ringed=ALL_LAYERS, land_lift=0.0, capped=False):
+def _through(ringed=ALL_LAYERS, land_lift=0.0, capped=False, flush_top=False):
     """The same board with a through via at x = 10 mm instead (0.6 mm land, 0.3 mm drill),
     with annular rings on the `ringed` layers; In1 is poured over the whole board."""
     copper, bands = section.stack_layout(HEIGHTS, THICKNESS, STACK, SAVED)
     layers = {"In1.Cu": section.rings(ALONG_X, *square(-20 * MM, -15 * MM, 20 * MM, 15 * MM))}
     vias = {"xy": np.array([(10 * MM, 0.0)]), "diameter": np.array([0.6 * MM]), "drill": np.array([0.3 * MM]),
             "top": ["F.Cu"], "bottom": ["B.Cu"], "ringed": [set(ringed)], "core_top": [capped], "core_bottom": [capped],
-            "capped": [capped]}
+            "capped": [capped], "flush_top": [flush_top]}
     return section.cross_section(ALONG_X, square(-20 * MM, -15 * MM, 20 * MM, 15 * MM), layers, copper, bands,
                                  vias=vias, plating=25 * UM, cap_plating=20 * UM, land_lift=land_lift)
 
@@ -324,6 +324,13 @@ def test_lands_stand_as_far_out_as_in_3d():
     assert color_at(capped, 10 * MM, 1542 * UM) == section.COPPER  # across the drill under the cap
     assert color_at(capped, 10 * MM, 1560 * UM) == section.COPPER  # the cap plating, from 1543 um
     assert color_at(capped, 10 * MM, 1564 * UM) is None
+
+
+def test_a_capped_via_in_a_pad_is_flush_with_it():
+    rects = _through(land_lift=3 * UM, capped=True, flush_top=True)
+    for x in (10 * MM, (10 + 0.25) * MM):  # over the drill, on the land
+        assert color_at(rects, x, 1539 * UM) == section.COPPER and color_at(rects, x, 1542 * UM) is None
+        assert color_at(rects, x, -20 * UM) == section.COPPER  # the other end, in no pad: its cap as before
 
 
 def test_a_plug_is_solder_mask_ink():

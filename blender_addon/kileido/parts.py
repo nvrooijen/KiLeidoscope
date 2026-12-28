@@ -51,7 +51,7 @@ board.model_objects_by_fp in place of KiCad's models. So they follow the footpri
 with KiCad's model visibility, fade in X-ray, cut open and fold as KiCad's models do. A
 footprint without a KiCad model gets its part too. Objects may carry a role, kls_role:
 "case" fades when X-ray opens the selected part, "contacts" take solder, "field" is placed
-hidden; any other stays as it is.
+hidden, "substrate" (what the part is built on) stays; any other stays as it is.
 
 A library that cannot be used for a footprint (an index KiLeidoscope cannot follow, a
 part that fails to place) leaves that footprint KiCad's model and says so in the Parts
@@ -552,6 +552,7 @@ def refresh(rebind=False, settle=True):
         highlight.refresh()
         focus.refresh()  # the parts' materials fade in X-ray
         cut.add_materials()  # and are cut open with the board
+        cut.follow_parts()  # and those wholly on its removed side seen by no ray
     state.log(f"part libraries: {len(board.swapped)} footprints carry a part, {len(changed)} changed")
     return len(changed)
 
@@ -965,6 +966,7 @@ def save_to_my_parts(footprint):
             copy.matrix_parent_inverse = Matrix.Identity(4)
             copy.matrix_basis = unturned @ _local(obj, footprint)
             copy.hide_viewport = copy.hide_render = False
+            cut.own_rays(copy)  # seen by every ray it was made to be seen by, not as the cut has it
             for key in _OWN:
                 copy.pop(key, None)
             for slot in copy.material_slots:

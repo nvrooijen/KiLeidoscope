@@ -260,6 +260,7 @@ def place_root(obj):
     if any(abs(a - b) > MOVED_M for row, other in zip(obj.matrix_world, target) for a, b in zip(row, other)):
         obj.matrix_world = target  # only when it moved (matrix_world is float32): every object of the board follows
         _cut_moved()
+        _solder_moved()
     group = bpy.data.node_groups.get(owned_name(SPACE))
     if group is not None:
         _bind(group, obj, matrix)
@@ -286,6 +287,14 @@ def follow_root(obj):
     from . import findings_markers  # it imports modules that import this one
     findings_markers.invalidate()
     _cut_moved()
+    _solder_moved()
+
+
+def _solder_moved():
+    """The board moved: solder on another board resting on it, or on it resting on another
+    board, is built again (solder.boards_moved)."""
+    from . import solder  # it imports this module
+    solder.boards_moved()
 
 
 def _cut_moved():

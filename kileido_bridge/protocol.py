@@ -159,8 +159,9 @@ def _pad_drill(pad: model.Pad) -> tuple[tuple[int, int, int, int], float, int, i
     if not pad.drill or min(pad.drill) <= 0:
         return None
     oval = pad.drill_shape == "oval"
-    # Plated when the pad has copper anywhere; np_thru_hole pads have none.
-    plated = any(name not in model.PASTE_LAYERS for name in pad.polygons)
+    # Plated when the pad has copper anywhere, unless KiCad calls it NPTH: an unplated hole
+    # can still have a copper ring (a connector's shell slots).
+    plated = not pad.npth and any(name not in model.PASTE_LAYERS for name in pad.polygons)
     return (*pad.pos, *pad.drill), pad.drill_angle_rad, int(oval), int(plated)
 
 

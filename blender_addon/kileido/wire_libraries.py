@@ -66,7 +66,9 @@ model's cores; "length" (mm, optional, 150 without): the cable's length to start
 two striped ("white/orange": white with an orange stripe), which its board wire takes unless
 the user or a KiCad field gives it one; "pairs" (optional): [{"cores": [1, 2], "lay": 15.0},
 ...], cores twisted in pairs (lay: mm a turn), whose board wires twist round each other on
-their way into it.
+their way into it; "looks" (optional, API_VERSION 11): each core's jacket look, the name of a
+look in the same library's "looks" (or null: none), which its board wire takes unless its Look
+is set in the Wires tab (a coax's clear dielectric, say).
 
 And along items (API_VERSION 4): a model that sits along a wire's or cable's way (a ferrite
 sleeve, a cable tie), listed under "along":
@@ -128,6 +130,9 @@ Since API_VERSION 8:
   ...] (mm), in core order: the board wire that is core n takes the n-th (a core past the list,
   "conductor" and "outside"), as a USB cable's power cores are thicker than its data pair's.
   Without it, every core takes "conductor" and "outside".
+- since API_VERSION 12 a cable entry may give its cores' conductors' "finish" (optional):
+  "bare" (bare copper) or "tinned"; its board wires take it, as they take its sizes (the Wires
+  column shows it, not to be changed). Without it: each wire's own Finish (Tinned to start).
 
 Since API_VERSION 9 a housing entry may give "untwist" (mm, optional, 0 without): plugged on
 with a cable that twists its wires in pairs ("pairs"), each pair's two wires first run straight
@@ -144,6 +149,14 @@ side by side as its two lie, in a smooth S (under when its cores lie lower in th
 theirs, else over), as deep as clears them as they go on; only then do its two come together.
 Its run is cut back further where that S needs the room.
 
+Since API_VERSION 10 a housing's attach Empty may give its own wire's end, for a contact whose
+wire ends unlike the others' (a coax among plain wires, its shield soldered further back):
+STRIP ("kls_wire_strip", mm) and JACKET ("kls_wire_jacket", mm), its "strip" and "jacket"
+instead of the entry's; and on an aimed housing's, STEP ("kls_wire_step", [down, along] mm):
+from where its jacket ends, its bare conductor steps `down` (along the Empty's -Z, its +Y's
+square; negative: up) over `along` of its way, in a smooth S, then runs on to its tip at that
+level ("strip" counts along its way, the step's included). Without them: the entry's, straight.
+
 Another add-on reaches this module without knowing how KiLeidoscope was loaded:
 
     import sys
@@ -152,11 +165,13 @@ Another add-on reaches this module without knowing how KiLeidoscope was loaded:
         wires.add_library("My cables", "C:/.../my_cables.blend")
 
 For other add-ons, public and kept stable: `add_library`, `has_library`, `remove_library`,
-`refresh_all`, INDEX, COLOUR_ATTRIBUTE, UV_MAP, ATTACH, CORE, MOUTH and API_VERSION, and the
-index's keys above (API_VERSION 1: looks; 2: ends; 3: cables; 4: a cable's Path, along items; 5:
-housings; 6: a cable's cores are its board wires, run on through it; 7: a housing's ATTACH as
-text, "aimed", MOUTH; 8: a plugged housing's insides kept by X-ray, a cable's "sizes"; 9: a
-housing's "untwist", a split pair's dip). Versions add: what is here stays, and API_VERSION
+`refresh_all`, INDEX, COLOUR_ATTRIBUTE, UV_MAP, ATTACH, CORE, MOUTH, STRIP, JACKET, STEP and
+API_VERSION, and the index's keys above (API_VERSION 1: looks; 2: ends; 3: cables; 4: a cable's
+Path, along items; 5: housings; 6: a cable's cores are its board wires, run on through it; 7: a
+housing's ATTACH as text, "aimed", MOUTH; 8: a plugged housing's insides kept by X-ray, a cable's
+"sizes"; 9: a housing's "untwist", a split pair's dip; 10: a contact's STRIP, JACKET, STEP; 11: a
+cable's "looks"; 12: a cable's "finish").
+Versions add: what is here stays, and API_VERSION
 counts what was added; but for 6, which changed what a cable model should hold: no cores of its
 own (before, its CORE objects drew them; the board wires ended at its attach points).
 """
@@ -171,10 +186,11 @@ import bpy
 
 from . import focus, nodes, settings, state
 
-API_VERSION = 9  # 1: looks; 2: ends; 3: cables; 4: Path, along items; 5: housings; 6: cores run through;
-#                 7: a housing's text pad numbers, aimed contacts, its cable's mouth; 8: a plugged
-#                 housing's insides kept by X-ray, a cable's "sizes"; 9: a housing's "untwist", a
-#                 split pair's dip
+API_VERSION = 12  # 1: looks; 2: ends; 3: cables; 4: Path, along items; 5: housings; 6: cores run through;
+#                  7: a housing's text pad numbers, aimed contacts, its cable's mouth; 8: a plugged
+#                  housing's insides kept by X-ray, a cable's "sizes"; 9: a housing's "untwist", a
+#                  split pair's dip; 10: a contact's own strip, jacket and step; 11: a cable
+#                  core's own look; 12: a cable's conductors' finish
 MODULE_ALIAS = "kileidoscope_wires"  # the name other add-ons look this module up by
 INDEX = "kls_wire_index"  # a library .blend's index: a text datablock of JSON
 COLOUR_ATTRIBUTE = "kls_wire_colour"  # on a wire's objects: its jacket colour (linear RGBA), for a look to read
@@ -196,6 +212,10 @@ ATTACH = "kls_wire_attach"  # on a cable model's Empty: the core whose board wir
 CORE = "kls_wire_core"  # on a cable model's object: the core whose wire's colour it takes (API 3's own cores;
 #                         kept for older models: since API 6 the board wires are the cores)
 MOUTH = "kls_wire_mouth"  # on a housing's Empty: where its cable starts (+Y the cable's way on, +Z up)
+STRIP = "kls_wire_strip"  # on a housing's attach Empty (API 10): its wire's "strip" (mm), instead of the entry's
+JACKET = "kls_wire_jacket"  # on a housing's attach Empty (API 10): its wire's "jacket" (mm), instead of the entry's
+STEP = "kls_wire_step"  # on an aimed housing's attach Empty (API 10): [down, along] (mm), its bare conductor's step
+FINISHES = ("tinned", "bare")  # a cable's cores' conductors its "finish" may give (API 12)
 MM = 1e-3
 _problems = {}  # library key -> what is wrong with it: listing()'s "problem"
 
@@ -391,8 +411,12 @@ def _cable_entry(entry, collections):
             if not 0 < one < two:
                 return None
             sizes[core] = (one, two)
+    looks = entry.get("looks")  # (API_VERSION 11: each core's jacket look, a look of this library, or none)
+    looks = [str(look) if isinstance(look, str) and look else None for look in looks] if isinstance(looks, list) else []
+    finish = str(entry.get("finish", "")).strip().lower()  # (API_VERSION 12: its cores' conductors, or none)
     return {"name": entry["name"], "collection": collection, "cores": cores, "conductor": conductor,
-            "outside": outside, "length": length, "colours": colours, "pairs": pairs, "sizes": sizes}
+            "outside": outside, "length": length, "colours": colours, "pairs": pairs, "sizes": sizes,
+            "looks": looks, "finish": finish if finish in FINISHES else None}
 
 
 def _housing_entry(entry, collections):

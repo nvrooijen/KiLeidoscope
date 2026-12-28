@@ -200,6 +200,25 @@ def main():
     dome = coordinates(flowed_top)[:, 2] - top.location.z
     assert 0 < dome.max() <= solder.MAX_DOME_M
 
+    # A drill in the pad (an SMT nut's, a mounting hole's): KiCad's paste runs across it, solder does not.
+    # With no part on it no solder at all; with one on its left half, solder with the hole left open
+    centre, across = 0.5 * (low + high), 0.3e-3
+    hole = part("J3 drill", J3, "top", (0, 0, 0), (1e-6, 1e-6, 1e-6), tin)
+    board.model_objects_by_fp[J3].remove(hole.name)
+    hole.location = (*centre, 0.0)
+    hole["kls_drill"], hole["kls_id"], hole["kls_drill_size"] = 1, next(iter(dict(solder._apertures(top)))), (across, across)
+    assert build(top)[1]["apertures"] == 0
+    seat = top.location.z - 3e-6
+    nut = part("J3 nut", J3, "top", (*(low - 0.1e-3), seat), (centre[0], high[1] + 0.1e-3, seat + 0.3e-3), tin)
+    bpy.context.view_layer.update()
+    assert build(top)[1]["apertures"] == 1
+    from_hole = np.hypot(*(coordinates(flowed_top)[:, :2] - centre).T)
+    assert from_hole.min() > 0.49 * across and signed_volume(flowed_top) > 0.0, (from_hole.min(), signed_volume(flowed_top))
+    board.model_objects_by_fp[J3].remove(nut.name)
+    for made in (nut, hole):
+        bpy.data.objects.remove(made)
+    assert build(top)[1]["apertures"] == 1  # the drill gone: the pad's dome again
+
     # A termination over the pad's left half (0.3 mm high): solder climbs it, falling off
     # towards the pad's far edge, never above the metal
     seat = top.location.z - 3e-6  # the copper's face (the paste sits 3 um over it)
@@ -534,10 +553,12 @@ def main():
     assert solder.last_build()["joints"] == 1
     drill["kls_pad_number"] = "1"
     vendor.data.materials[0] = grey
-    # ... and a library part's object with a role only by that role: its case holds no solder
+    # ... and whatever role a library part gives what is in the pad's hole: a stamped shell's
+    # leg is its "case", and soldered (from the real outlines: solder._shaped)
     vendor["kls_role"] = "case"
     solder.refresh()
-    assert solder.last_build()["joints"] == 0
+    assert solder.last_build()["joints"] == 1
+    assert signed_volume(objects[joint]) > 0
     state.board.model_objects_by_fp[J1].remove(vendor.name)
 
     # A pin ending inside the board (above mid-board): found just inside the face it leaves by

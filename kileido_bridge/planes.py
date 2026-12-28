@@ -377,8 +377,9 @@ def _polylines(ring: np.ndarray, box) -> list[list[Point]]:
 # vias
 
 def plated(record) -> bool:
-    """A pad with a plated hole: a barrel through the board."""
-    return isinstance(record, model.Pad) and bool(record.drill) and min(record.drill) > 0 and has_copper(record)
+    """A pad with a plated hole: a barrel through the board (an NPTH pad's copper ring has none)."""
+    return (isinstance(record, model.Pad) and bool(record.drill) and min(record.drill) > 0 and not record.npth
+            and has_copper(record))
 
 
 def barrel(index: BoardIndex, record) -> tuple[str, ...]:

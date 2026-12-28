@@ -307,6 +307,12 @@ def main():
         rows = [f"kileido_show_{row}" for row in ("board", "vias", "F_Cu", "In1_Cu", "In2_Cu", "B_Cu")]
         for row in rows:
             setattr(scene, row, False)
+        # Lit metal under area lights: one pixel at 8 samples reads 0.53 to 0.85 by its seed for 0.72. So
+        # many samples, on a small patch round the pixel read (the frame's middle).
+        few, scene.cycles.samples = scene.cycles.samples, 512
+        scene.render.use_border, scene.render.use_crop_to_border = True, False
+        scene.render.border_min_x = scene.render.border_min_y = 0.47
+        scene.render.border_max_x = scene.render.border_max_y = 0.54
         for layer, inside in (("B.Cu", 1), ("F.Cu", -1)):  # the side its laminate face is seen from: above, below
             shown = "kileido_show_" + layer.replace(".", "_")
             setattr(scene, shown, True)
@@ -321,6 +327,7 @@ def main():
                 got = color_at(scene, render(scene, f"{layer}_from_{'above' if side > 0 else 'below'}"), point)
                 assert np.abs(got - np.array(wanted[:3])).max() < TOLERANCE, (layer, side, got, wanted)
             setattr(scene, shown, False)
+        scene.cycles.samples, scene.render.use_border = few, False
         for material in ("copper:F.Cu", "copper:B.Cu", "vias"):  # the lands too: top above mid-board, bottom below
             assert colors.EXPOSED in board.materials[material].node_tree.nodes
         for row in rows:

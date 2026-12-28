@@ -82,8 +82,9 @@ Each object of a part can carry a custom property `kls_role`. A part without rol
 |---|---|
 | `case` | With the part selected in X-ray mode it fades with the rest of the board, so the insides show. **Transparent cases** fades every case at once |
 | `insides` | Drawn only while something opens the part: Transparent cases, the cut plane, or X-ray with the part selected. Inside an opaque case they would show nothing and still cost drawing time. A part with a `cover`, or with no case, always shows them. When X-ray opens the part they stay as they are |
-| `cover`, `light` | Stay as they are when X-ray opens the part (`cover`: a clear outside you see in through; Transparent cases fades it with the case) |
+| `cover`, `light` | Stay as they are when X-ray opens the part (`cover`: a clear outside you see in through; Transparent cases fades it with the case, but for an LED's lens or dome while the LED is on) |
 | `contacts` | Stay as well, and reflowed solder climbs them |
+| `substrate` | What the part is built on (a chip resistor's alumina, a chip LED's board): stays when X-ray opens the part, and Transparent cases leaves it as it is. Reflowed solder climbs the contacts wrapped round it as if it were not there |
 | `field` | Placed hidden. Collision checks and selection boxes leave them out |
 
 Without `contacts`, reflowed solder climbs the faces whose material KiCad's palette calls metal (`PIN-01`, `PIN-02`, `MET-*`). A material KiLeidoscope recognised keeps that name in its custom property `kls_kicad_material`, also in a part saved to My parts, so its pins stay metal for the solder after you change their colour. Set it on a material of your own (`PIN-01`) for the same.

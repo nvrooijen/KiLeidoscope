@@ -238,8 +238,9 @@ def check_part_selected():
 
 
 def check_fold_handover(scene):
-    """The fold works on the picked board: picking board 1 leaves board 2 flat, picking board 2
-    folds it again."""
+    """The fold is the picked board's tool, and a board left keeps its fold: picking board 1
+    parks board 2 folded (its copies at fixed angles, no handles, its parts where they fold
+    to, its node group under its own name), picking board 2 folds it live again from there."""
     with state.using(2):
         flat = {obj.name: np.array(poses.in_root(obj)) for obj in fold._parts()}
     assert boardprops.name("kileido_flex") == "kileido_b2_flex"  # the picked board's own, as the panel shows it
@@ -247,19 +248,55 @@ def check_fold_handover(scene):
     boardprops.put(scene, "kileido_fold", 1.0)
     assert scene.kileido_b2_flex and not scene.kileido_flex and scene.kileido_b2_fold == 1.0
     assert fold._folded_collection() is not None and fold._grips()
-    slots.pick(1)
+    handles = [grip.rotation_euler.z for grip in fold._grips()]
+    group = bpy.data.node_groups.get(fold.GROUP)
     with state.using(2):
-        assert fold._folded_collection() is None and not fold._grips(), "board 2 still folded"
-        moved = [name for name, matrix in flat.items()
+        folded = {obj.name: np.array(poses.in_root(obj)) for obj in fold._parts()}
+    assert any(np.abs(folded[name] - flat[name]).max() > 1e-6 for name in flat), "the fold moved no part"
+    slots.pick(1)
+    assert not fold._grips(), "the handles stay with the picked board"
+    assert bpy.data.node_groups.get(fold.GROUP) is None and group.name.startswith(fold.GROUP + " "), group.name
+    with state.using(2):
+        collection = fold._folded_collection()
+        assert collection is not None and list(collection[fold.PARKED]) == pytest_approx(handles), "board 2 unfolded"
+        assert collection[fold.PARKED_GROUP] == group.name and fold.folded()
+        for copy in collection.objects:
+            assert not (copy.animation_data and copy.animation_data.drivers), f"{copy.name} still driven"
+            modifier = copy.modifiers["KLS Fold"]
+            for identifier, angle in zip(fold._angle_sockets(modifier.node_group), handles):
+                owner, path = fold._angle_input(modifier, identifier)
+                value = owner.value if path == "value" else modifier[identifier]
+                assert abs(value - angle) < 1e-6, (copy.name, value, angle)
+        moved = [name for name, matrix in folded.items()
                  if np.abs(np.array(poses.in_root(state.board.collection.all_objects[name])) - matrix).max() > 1e-6]
-        assert not moved, moved
+        assert not moved, f"parts left their fold: {moved}"
+        fold.unfold_parts()  # a model binding on board 2 (models.bind_root) and its refold after
+        fold.refold_parts()
+        moved = [name for name, matrix in folded.items()
+                 if np.abs(np.array(poses.in_root(state.board.collection.all_objects[name])) - matrix).max() > 1e-6]
+        assert not moved, f"parts not refolded: {moved}"
     assert fold._folded_collection() is None, "board 1 has no flex: nothing folds"
     slots.pick(2)
     fold._settled()  # the timer `pick` started
-    assert fold._folded_collection() is not None, "board 2 folded again"
+    collection = fold._folded_collection()
+    assert collection is not None and fold.PARKED not in collection, "board 2 folds live again"
+    assert [grip.rotation_euler.z for grip in fold._grips()] == pytest_approx(handles), "not at its parked angles"
+    assert not [g.name for g in bpy.data.node_groups if g.name.startswith(fold.GROUP + " ")], "a parked group left"
+    with state.using(2):
+        moved = [name for name, matrix in folded.items()
+                 if np.abs(np.array(poses.in_root(state.board.collection.all_objects[name])) - matrix).max() > 1e-6]
+    assert not moved, f"parts not where the fold puts them: {moved}"
     boardprops.put(scene, "kileido_fold", 0.0)
     boardprops.put(scene, "kileido_flex", False)
     fold._settled()
+
+
+def pytest_approx(values, tolerance=1e-6):
+    """Values that compare equal to `values` within `tolerance`."""
+    class Approx(list):
+        def __eq__(self, other):
+            return len(other) == len(self) and all(abs(a - b) <= tolerance for a, b in zip(self, other))
+    return Approx(values)
 
 
 def check_other_board_leaves_picked_tools(scene):

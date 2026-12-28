@@ -125,7 +125,7 @@ def _pad(pad: model.Pad, all_copper: tuple[str, ...]) -> list:
     """A row of `COLUMNS["pads"]`."""
     copper = sorted((layer for layer in pad.polygons if layer not in model.PASTE_LAYERS), key=_layer_key)
     drilled = pad.drill is not None and min(pad.drill) > 0
-    kind = ("th" if copper else "npth") if drilled else "smd"
+    kind = ("th" if copper and not pad.npth else "npth") if drilled else "smd"
     points = [point for layer in copper for polygon in pad.polygons[layer] for point in polygon[0]]
     if points:
         x0, y0 = min(p[0] for p in points), min(p[1] for p in points)

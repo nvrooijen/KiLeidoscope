@@ -7,7 +7,8 @@ runs straight on into its core's place at the mouth, the cores taken in the natu
 the pads' numbers (A2, A10, B1, not A10, A2, B1); the cable starts at the mouth, its path too,
 and a path dragged off it is put back on it (Bend by hand). The same housing without its cable,
 and one aimed without a mouth: each wire out along its Empty's +Y, on RISE_M, then where its
-Direction heads.
+Direction heads. In both, B1's Empty gives its own end (API 10): its strip and jacket, and a
+step: its bare conductor from its jacket's start down a smooth S, then on at that level.
 
 blender --background --factory-startup --python tests/blender/run_wire_plug_mouth.py
 """
@@ -39,7 +40,31 @@ STRIP, SUNK, OUTSIDE = 1.0e-3, 1.5e-3, 1.24e-3
 CORE_AT = (-1.3e-3, 0.0, 1.3e-3)  # the cable's cores across it at its mouth (its own X), core 1 first
 CABLE_LENGTH = 40e-3
 WAY = np.array((1.0, 0.0, 0.0))  # the Empties' +Y in J9's frame
+UP = np.array((0.0, 0.0, 1.0))  # their +Z
 TURNED = (0.0, 0.0, -0.5 * math.pi)  # an Empty turned so: its +Y along J9's +X, its +Z up
+OWN_PAD = "B1"  # its Empty's own end (API 10): strip, jacket (m), its step down over along (m)
+OWN_STRIP, OWN_SUNK, OWN_DOWN, OWN_ALONG = 1.4e-3, 0.6e-3, 0.3e-3, 0.5e-3
+OWN = {wire_libraries.STRIP: OWN_STRIP * 1e3, wire_libraries.JACKET: OWN_SUNK * 1e3,
+       wire_libraries.STEP: [OWN_DOWN * 1e3, OWN_ALONG * 1e3]}
+
+
+def ends_of(number):
+    """Pad `number`'s wire's strip, jacket and step down (m)."""
+    return (OWN_STRIP, OWN_SUNK, OWN_DOWN) if number == OWN_PAD else (STRIP, SUNK, 0.0)
+
+
+def check_step(line, at):
+    """B1's conductor's rings (`rings`, tip first): level at its tip, down OWN_DOWN, from OWN_ALONG
+    past its jacket's start on; rising only, never past its jacket's height, along its way."""
+    along = (at - line) @ WAY  # (how far back from its attach point)
+    level = HEIGHT - OWN_DOWN
+    low = along >= OWN_SUNK + OWN_ALONG - 1e-9
+    tol = 1e-8  # (the mesh's attributes are single precision)
+    assert low.sum() >= 2 and np.abs(line[low, 2] - level).max() < tol, line[:, 2]
+    assert np.all(np.diff(line[:, 2]) >= -tol) and line[:, 2].max() <= HEIGHT + tol, line[:, 2]
+    assert np.all(np.diff(along) <= tol), along  # (tip first, on toward its attach point)
+    middle = np.argmin(np.abs(along - (OWN_SUNK + 0.5 * OWN_ALONG)))
+    assert math.isclose(line[middle, 2], HEIGHT - 0.5 * OWN_DOWN, abs_tol=0.05 * OWN_DOWN), line[middle]
 
 
 def box(name, low, high):
@@ -81,7 +106,7 @@ def make_library(path):
         collection.objects.link(body)
         for pad, number in RENUMBERED.items():
             collection.objects.link(empty(f"{name} {number}", contact(pad), TURNED,
-                                          **{wire_libraries.ATTACH: number}))
+                                          **{wire_libraries.ATTACH: number, **(OWN if number == OWN_PAD else {})}))
         if mouthed:
             collection.objects.link(empty(f"{name} mouth", mouth(), TURNED, **{wire_libraries.MOUTH: 1}))
         made.append(collection)
@@ -229,10 +254,15 @@ def main():
         assert conductor.get(wires.PLUG) == 1 and jacket.get(wires.PLUG) == 1
         at = contact(pad)
         # out of the housing along its Empty's +Y: its conductor's tip SUNK + STRIP back, its jacket SUNK
-        # back, and nothing past where it leaves (no rise, no bend)
+        # back, and nothing past where it leaves (no rise, no bend); B1's its own, its tip stepped down
         line, coat = rings(conductor), rings(jacket)
-        assert np.allclose(line[0], at - WAY * (SUNK + STRIP), atol=1e-7), (number, line[0])
-        assert np.allclose(coat[0], at - WAY * SUNK, atol=1e-7), (number, coat[0])
+        strip, sunk, down = ends_of(number)
+        assert np.allclose(line[0], at - WAY * (sunk + strip) - UP * down, atol=1e-7), (number, line[0])
+        assert np.allclose(coat[0], at - WAY * sunk, atol=1e-7), (number, coat[0])
+        if number == OWN_PAD:
+            check_step(line, at)
+        else:
+            assert len(line) == 3, (number, len(line))  # (straight: its tip, its jacket's start, its attach point)
         assert np.allclose(line[-1], at, atol=1e-7) and np.allclose(coat[-1], at, atol=1e-7), (number, line[-1])
         path = wire_paths.find(j9["kls_id"], pad_of[number])
         start, heading = wire_paths.start_of(path)
@@ -307,8 +337,13 @@ def main():
                             abs_tol=1e-4), item.length_mm
         line = rings(found[("J9", number, "conductor")][0])
         at = contact(pad)
-        assert np.allclose(line[0], at - WAY * (SUNK + STRIP), atol=1e-7)
+        strip, sunk, down = ends_of(number)
+        assert np.allclose(line[0], at - WAY * (sunk + strip) - UP * down, atol=1e-7), (number, line[0])
         assert np.allclose(line[-1], at + WAY * wires.RISE_M, atol=1e-7), (number, line[-1])
+        if number == OWN_PAD:
+            check_step(line[line @ WAY <= at[0] + 1e-9], at)  # (up to its attach point)
+            coat = rings(found[("J9", number, "jacket")][0])
+            assert np.allclose(coat[0], at - WAY * sunk, atol=1e-7), coat[0]
         drawn = centres(found[("J9", number, "jacket")][0])
         assert np.abs(drawn[:, 2] - HEIGHT).max() < 1e-6 and drawn[:, 0].max() > at[0] + wires.RISE_M + 4e-3
     items["A2"].direction = 0.0  # J9's -Y: a level bend from +X round to -Y

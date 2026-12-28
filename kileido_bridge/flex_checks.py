@@ -25,6 +25,7 @@ from .flex import COVERLAY_NM, DYNAMIC_RATIO, STATIC_RATIO, STATIC_RATIO_MULTI
 from .model import BoardSnapshot, Point, Polygon, Ring, to_jsonable
 
 BEND_MARGIN_NM = 500_000  # kept clear either side of a bend's curved area
+STRAIGHT_SINE = math.sin(math.radians(1))  # a part turned less than this off square lies straight
 SQUARE_DEG = 10.0  # a trace may cross a bend this far off square
 PARALLEL_DEG = 5.0
 STACKED_NM = 1_000_000  # traces on two flex layers overlapping for this long are stacked
@@ -204,6 +205,29 @@ def _angled(snapshot, model, bands) -> list[Finding]:
             for (net, index), (off, at, ids) in found.items()]
 
 
+def _part_box(footprint, pads) -> tuple[tuple[float, float], ...]:
+    """The corners of a part's box. KiCad's box lies straight on the board, so round a part
+    turned by, say, 30 degrees it is far larger than the part. Then: the box in the part's
+    own directions that fills KiCad's, its overhang past the pads the same all round."""
+    x, y, w, h = footprint.bbox_nm
+    straight = ((x, y), (x + w, y), (x + w, y + h), (x, y + h))
+    cos, sin = math.cos(footprint.rotation_rad), math.sin(footprint.rotation_rad)
+    points = [point for pad in pads for polygons in pad.polygons.values() for polygon in polygons
+              for point in polygon[0]]
+    if min(abs(cos), abs(sin)) < STRAIGHT_SINE or not points:
+        return straight
+    middle = (x + w / 2, y + h / 2)
+    across, down = (cos, -sin), (sin, cos)  # the part's own x and y on the board (y down, turned counter-clockwise)
+    half_x, half_y = (max(abs((p[0] - middle[0]) * axis[0] + (p[1] - middle[1]) * axis[1]) for p in points)
+                      for axis in (across, down))
+    # A box w by h turned by the angle fills (w + h) * (|cos| + |sin|) of KiCad's width plus height.
+    overhang = max(0.0, ((w + h) / (abs(cos) + abs(sin)) - 2 * half_x - 2 * half_y) / 4)
+    half_x, half_y = half_x + overhang, half_y + overhang
+    return tuple((middle[0] + i * half_x * across[0] + j * half_y * down[0],
+                  middle[1] + i * half_x * across[1] + j * half_y * down[1])
+                 for i, j in ((-1, -1), (1, -1), (1, 1), (-1, 1)))
+
+
 def _on_bends(snapshot, bands, references) -> list[Finding]:
     findings = []
     for via in snapshot.vias:
@@ -217,8 +241,7 @@ def _on_bends(snapshot, bands, references) -> list[Finding]:
     for footprint in snapshot.footprints:
         pads = pads_by_footprint.get(footprint.id, [])
         if footprint.bbox_nm is not None:
-            x, y, w, h = footprint.bbox_nm
-            corners = ((x, y), (x + w, y), (x + w, y + h), (x, y + h))
+            corners = _part_box(footprint, pads)
         else:
             corners = tuple(pad.pos for pad in pads) or (footprint.pos,)
         for index, band in bands:

@@ -297,8 +297,10 @@ def fill_single():
 
 def drills():
     """The wall of a round or oblong drill: a rounded-rectangle outline swept from
-    the object's z up by Depth. The hole itself is see-through (holes.py)."""
-    group, source, sink = _group("KLS_Drills_v2", (("Material", "NodeSocketMaterial"),
+    the object's z up by Depth. The hole itself is see-through (holes.py). A mesh whose
+    points carry `kls_wall` is that wall already, trimmed where another drill overlaps
+    (apply._trim_walls): it passes through as it is."""
+    group, source, sink = _group("KLS_Drills_v3", (("Material", "NodeSocketMaterial"),
                                                     ("Width", "NodeSocketFloat"),
                                                     ("Height", "NodeSocketFloat"),
                                                     ("Depth", "NodeSocketFloat")))
@@ -338,16 +340,30 @@ def drills():
     wall = nodes.new("GeometryNodeCurveToMesh")
     links.new(normal.outputs["Curve"], wall.inputs["Curve"])
     links.new(profile.outputs["Curve"], wall.inputs["Profile Curve"])
-    flat = nodes.new("GeometryNodeSetShadeSmooth")
-    flat.inputs["Shade Smooth"].default_value = False
-    links.new(wall.outputs["Mesh"], flat.inputs["Mesh"])
+    built = nodes.new("GeometryNodeInputNamedAttribute")
+    built.data_type = "BOOLEAN"
+    built.inputs["Name"].default_value = "kls_wall"
+    anchor = nodes.new("FunctionNodeBooleanMath")
+    anchor.operation = "NOT"
+    links.new(built.outputs["Attribute"], anchor.inputs[0])
     on_points = nodes.new("GeometryNodeInstanceOnPoints")
     links.new(source.outputs["Geometry"], on_points.inputs["Points"])
-    links.new(flat.outputs["Mesh"], on_points.inputs["Instance"])
+    links.new(anchor.outputs[0], on_points.inputs["Selection"])
+    links.new(wall.outputs["Mesh"], on_points.inputs["Instance"])
     realized = nodes.new("GeometryNodeRealizeInstances")
     links.new(on_points.outputs["Instances"], realized.inputs["Geometry"])
+    trimmed = nodes.new("GeometryNodeDeleteGeometry")  # a trimmed wall as it is, without the anchor point
+    trimmed.domain = "POINT"
+    links.new(source.outputs["Geometry"], trimmed.inputs["Geometry"])
+    links.new(anchor.outputs[0], trimmed.inputs["Selection"])
+    joined = nodes.new("GeometryNodeJoinGeometry")
+    links.new(trimmed.outputs["Geometry"], joined.inputs["Geometry"])
+    links.new(realized.outputs["Geometry"], joined.inputs["Geometry"])
+    flat = nodes.new("GeometryNodeSetShadeSmooth")
+    flat.inputs["Shade Smooth"].default_value = False
+    links.new(joined.outputs["Geometry"], flat.inputs["Mesh"])
     painted = nodes.new("GeometryNodeSetMaterial")
-    links.new(realized.outputs["Geometry"], painted.inputs["Geometry"])
+    links.new(flat.outputs["Mesh"], painted.inputs["Geometry"])
     links.new(source.outputs["Material"], painted.inputs["Material"])
     links.new(painted.outputs["Geometry"], sink.inputs["Geometry"])
     return group
@@ -493,10 +509,14 @@ def vias():
     `ring_top`/`ring_bottom`: it has an annular ring there (KiCad's "Annular rings"). An end on
     inner copper (a blind via's floor, a buried via's ends) is a flat land on that copper,
     plated like the barrel; `z_top`/`z_bottom` stand `Land Lift` outside the copper they end
-    on. A `drilled` via is see-through in its bore (holes.py), so its lands read as rings
-    and its core reaches the surface. `Plating`: the barrel's wall, inside the drill (the
-    bore is the drill less twice that)."""
-    group, source, sink = _group("KLS_Vias_v14", (("Material", "NodeSocketMaterial"),
+    on. `flush_top`/`flush_bottom`: its land there lies in a pad (apply.refresh_flush): plated
+    over together with the pad, so no cap stands on it, and it ends just under the pad's face.
+    A `drilled` via is see-through in its bore (holes.py), so its lands read as rings
+    and its core reaches the surface. An outer end with neither ring nor cap (KiCad left the
+    unused ring off, as on micro vias) has no copper there: its barrel, tent and core end at
+    the laminate face. `Plating`: the barrel's wall, inside the drill (the bore is the drill
+    less twice that)."""
+    group, source, sink = _group("KLS_Vias_v16", (("Material", "NodeSocketMaterial"),
                                                    ("Drill Material", "NodeSocketMaterial"),
                                                    ("Bare Drill Material", "NodeSocketMaterial"),
                                                    ("Top Thickness", "NodeSocketFloat"),
@@ -575,33 +595,42 @@ def vias():
 
     diameter = _named(nodes, "diameter")
     drill = _named(nodes, "drill")
-    top = _named(nodes, "z_top")
-    bottom = _named(nodes, "z_bottom")
-    height = math("SUBTRACT", top, bottom)
+    sunk = math("MULTIPLY", source.outputs["Land Lift"], 0.5)  # in a pad: under its face, over a track's
+    top = math("SUBTRACT", _named(nodes, "z_top"), math("MULTIPLY", _named(nodes, "flush_top"), sunk))
+    bottom = math("ADD", _named(nodes, "z_bottom"), math("MULTIPLY", _named(nodes, "flush_bottom"), sunk))
     bore = math("MAXIMUM", math("MULTIPLY_ADD", source.outputs["Plating"], -2.0, drill), math("MULTIPLY", drill, 0.2))
     circle = nodes.new("GeometryNodeMeshCircle")
     circle.fill_type = "NGON"
     circle.inputs["Vertices"].default_value = VIA_VERTICES
     circle.inputs["Radius"].default_value = 0.5
 
-    def outer_land(z, copper, selection, sign, width):
+    def outer_land(z, copper, selection, sign, width, flush):
         """A land on outer copper (sign -1 on top, +1 at the bottom), `width` across, on the
         `selection` vias: a disk at the copper surface, or, for thick `copper`, a cylinder from
-        its inner face out through it and a capped via's `cap` plating, which stands proud."""
-        shape, scale_z = _disk_or_cylinder(nodes, links, math("ADD", copper, _named(nodes, "cap")), VIA_VERTICES,
-                                           1.0, copper)
+        its inner face out through it and a capped via's `cap` plating, which stands proud
+        (not in a pad: `flush`)."""
+        cap = math("MULTIPLY", _named(nodes, "cap"), math("SUBTRACT", 1.0, flush))
+        shape, scale_z = _disk_or_cylinder(nodes, links, math("ADD", copper, cap), VIA_VERTICES, 1.0, copper)
         return on_points(shifted_points(math("MULTIPLY_ADD", copper, sign, z)), selection, shape,
                          _xyz(nodes, links, width, math("MULTIPLY", scale_z, -sign)))  # grown back outward
 
     # Top and bottom, so vias read correctly from either side: a land where the via has a
     # ring, else (a capped via) its cap over the drill alone.
     capped = is_set(math("MULTIPLY", _named(nodes, "cap"), 1e6))  # cap > 0.5 um
+    # Where the barrel, tent and core end: out at the land, or, at an outer end with neither
+    # ring nor cap, the copper's thickness further in, on the laminate face.
+    bare_top, bare_bottom = (math("MULTIPLY", logic("NIMPLY", logic("NIMPLY", flag(f"outer_{end}"), flag(f"ring_{end}")),
+                                                    capped), source.outputs[thickness])
+                             for end, thickness in (("top", "Top Thickness"), ("bottom", "Bottom Thickness")))
+    end_top, end_bottom = math("SUBTRACT", top, bare_top), math("ADD", bottom, bare_bottom)
+    height = math("SUBTRACT", end_top, end_bottom)
     ends = []
     for z, thickness, end, sign in ((top, "Top Thickness", "top", -1.0), (bottom, "Bottom Thickness", "bottom", 1.0)):
         copper = source.outputs[thickness]
         ringless = logic("NIMPLY", flag(f"outer_{end}"), flag(f"ring_{end}"))
-        ends += [outer_land(z, copper, flag(f"ring_{end}"), sign, diameter),
-                 outer_land(z, copper, logic("AND", ringless, capped), sign, drill)]
+        flush = _named(nodes, f"flush_{end}")
+        ends += [outer_land(z, copper, flag(f"ring_{end}"), sign, diameter, flush),
+                 outer_land(z, copper, logic("AND", ringless, capped), sign, drill, flush)]
     lands = painted("Material", *ends)
 
     # Finished like the pads, or bare copper where a tent, plug or fill kept the finish out.
@@ -635,7 +664,7 @@ def vias():
     wall_mesh = nodes.new("GeometryNodeCurveToMesh")
     links.new(normal.outputs["Curve"], wall_mesh.inputs["Curve"])
     links.new(vertical_profile.outputs["Curve"], wall_mesh.inputs["Profile Curve"])
-    middle_points = shifted_points(math("MULTIPLY_ADD", height, 0.5, bottom))
+    middle_points = shifted_points(math("MULTIPLY_ADD", height, 0.5, end_bottom))
     barrel_scale = _xyz(nodes, links, bore, height)
     barrels = [on_points(middle_points, selection, painted(material, wall_mesh.outputs["Mesh"]), barrel_scale)
                for material, selection in plated.items()]
@@ -645,7 +674,7 @@ def vias():
     tents = [on_points(shifted_points(math("ADD", z, sign * TENT_LIFT_M)), flag(f"tent_{name}"),
                        painted(f"Tent {name.capitalize()} Material", circle.outputs["Mesh"]),
                        _xyz(nodes, links, tent_width, sign))
-             for name, z, sign in (("top", top, 1.0), ("bottom", bottom, -1.0))]
+             for name, z, sign in (("top", end_top, 1.0), ("bottom", end_bottom, -1.0))]
 
     # A plug or fill: a closed cylinder a hair inside the wall, short of each end (it never
     # shares a face with a land), over the halves of the barrel it fills (from the middle up
@@ -660,8 +689,9 @@ def vias():
     links.new(core.outputs["Mesh"], core_flat.inputs["Mesh"])
     # Its ends: at the surface in a drilled via (inside the ring), else under the land.
     solid = math("SUBTRACT", 1.0, _named(nodes, "drilled"))
-    under_top = math("SUBTRACT", top, math("MULTIPLY_ADD", source.outputs["Top Thickness"], solid, PLUG_INSET_M))
-    over_bottom = math("ADD", bottom, math("MULTIPLY_ADD", source.outputs["Bottom Thickness"], solid, PLUG_INSET_M))
+    under_top = math("SUBTRACT", end_top, math("MULTIPLY_ADD", source.outputs["Top Thickness"], solid, PLUG_INSET_M))
+    over_bottom = math("ADD", end_bottom, math("MULTIPLY_ADD", source.outputs["Bottom Thickness"], solid,
+                                               PLUG_INSET_M))
     core_middle = math("MULTIPLY", math("ADD", under_top, over_bottom), 0.5)
     reach = math("MAXIMUM", math("MULTIPLY", math("SUBTRACT", under_top, over_bottom), 0.5), 0.0)
     upper, lower = _named(nodes, "core_top"), _named(nodes, "core_bottom")

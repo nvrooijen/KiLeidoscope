@@ -75,6 +75,53 @@ def _m():
 def mask_image():
     """The board's mask image ("KLS holes", board 2's "B2 KLS holes"), or None."""
     return bpy.data.images.get(owned_name(IMAGE))
+
+
+def _lost(image):
+    """The mask no longer holds what was drawn into it. Drawn in memory, it stays dirty
+    until packed (`pack_for_save`); Blender can regenerate a generated image blank (an
+    undo that reads it back, a reload) without the add-on knowing, and a blank mask turns
+    every clipped material (copper, solder) see-through."""
+    return image is not None and image.packed_file is None and not image.is_dirty
+
+
+_due = set()  # slots whose lost mask is drawn again (`_redraw_lost`)
+
+
+@bpy.app.handlers.persistent
+def check_drawn(*_):
+    """After each scene update: a board whose mask was lost (`_lost`) is drawn again once
+    the update is over (a handler makes no data)."""
+    for slot in SLOTS:
+        with using(slot):
+            if board.holes is not None and board.holes.digest is not None and _lost(mask_image()):
+                board.holes.digest = None  # `rebuild` draws everything again
+                _due.add(slot)
+    if _due and not bpy.app.timers.is_registered(_redraw_lost):
+        bpy.app.timers.register(_redraw_lost, first_interval=0.0)
+
+
+def _redraw_lost():
+    for slot in tuple(_due):
+        with using(slot):
+            if board.holes is not None:
+                rebuild()
+    _due.clear()
+    return None
+
+
+def install():
+    if check_drawn not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(check_drawn)
+
+
+def uninstall():
+    if check_drawn in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(check_drawn)
+    if bpy.app.timers.is_registered(_redraw_lost):
+        bpy.app.timers.unregister(_redraw_lost)
+
+
 PARTIAL_MAX = 64  # more changed holes than this: redraw the whole mask
 
 
@@ -232,7 +279,7 @@ def rebuild():
     rows = {name: _rows(side) for name, side in CHANNELS}
     digest = hashlib.blake2b(np.asarray(_m().bounds).tobytes() + b"".join(r.tobytes() for r in rows.values())
                              + _m().outline[0].tobytes() + _m().outline[1].tobytes(), digest_size=16).digest()
-    if digest == _m().digest and mask_image() is not None:
+    if digest == _m().digest and mask_image() is not None and not _lost(mask_image()):
         refresh_sides()
         return
     _m().digest = digest

@@ -3,7 +3,7 @@
 bl_info = {
     "name": "KiLeidoscope",
     "author": "KiLeidoscope contributors",
-    "version": (1, 0, 2),
+    "version": (1, 0, 3),
     "blender": (5, 1, 0),
     "location": "View3D > Sidebar > KiLeidoscope",
     "description": "View read-only KiCad board geometry from a dump or live bridge",
@@ -1321,6 +1321,8 @@ def _draw_wire(layout, scene, label, item):
     length_why = wires.length_fixed(item)
     if length_why:  # a cable's wire whose Length places nothing now: shown, not to be changed
         fixed = {**fixed, "length_mm": round(item.length_mm, 1)}
+    if wires.cable_finish(item):  # a cable's wire: its conductor's finish the cable's, shown, not to be changed
+        fixed = {**fixed, "finish": wires.cable_finish(item)}
     gauge_awg = fixed.get("gauge", item.gauge) != "FOOTPRINT"
     main = [("gauge", "Gauge"), ("colour", "Colour"), ("cable", "Cable"),
             *((("cable_length_mm", "Cable length (mm)"),) if cabled else ()), ("direction", "Direction"),
@@ -1479,7 +1481,9 @@ def _draw_flex(layout, scene):
         column.label(text=f"{use.capitalize()} flex needs {need}× or more" if need is not None
                      else "Dynamic flex: 1 or 2 copper layers only")
     _draw_stiffeners(box, found.get("stiffeners", ()))
-    if fold.foldable():
+    if fold.failed():
+        _draw_wrapped(box, fold.failed(), icon="ERROR")
+    elif fold.foldable():
         box.prop(scene, boardprops.name("kileido_fold"), text="Fold", slider=True)
         _draw_steps(box, scene)
         _draw_animation(box, scene)
@@ -1605,7 +1609,7 @@ class KILEIDO_OT_fold_animation(bpy.types.Operator):
         scene = context.scene
         frames, fps = boardprops.get(scene, "kileido_fold_frames"), boardprops.get(scene, "kileido_fold_fps")
         if not fold.key_animation(frames, fps):
-            self.report({"WARNING"}, "Nothing to fold: no bends on this board")
+            self.report({"WARNING"}, fold.failed() or "Nothing to fold: no bends on this board")
             return {"CANCELLED"}
         self.report({"INFO"}, f"Fold keyed over frames 1-{frames} at {fps} fps")
         return {"FINISHED"}
@@ -2923,6 +2927,7 @@ def register():
     findings_draw.install()
     findings_markers.install()
     solder.install()
+    holes.install()
     undo.install()  # last: its undo handlers go first (the boards take their data back before the others read it)
     bpy.app.handlers.load_post.append(_file_loaded)
     bpy.app.handlers.frame_change_pre.append(phase.on_frame)
@@ -2968,6 +2973,7 @@ def unregister():
     findings_draw.uninstall()
     findings_markers.uninstall()
     solder.uninstall()
+    holes.uninstall()
     undo.uninstall()
     edge_plating.uninstall()
     for name in _scene_properties():

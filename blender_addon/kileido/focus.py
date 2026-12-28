@@ -64,7 +64,8 @@ KEEP = "kls_focus_keep"  # on an object: 1 keeps it unfaded (a selected library 
 SEE_THROUGH = "kls_see_through"  # on an object: 1 fades it whatever X-ray does (library parts' cases)
 FOCUS = "kls_focus"  # on an object: (KEEP, SEE_THROUGH, WHOLE), what the steady stage reads: one
 # object attribute, not two, as Eevee reads at most eight per material and a part's own may need most
-OPENED = ("insides", "contacts", "cover", "light", "field")  # what of a selected library part stays: all but its case
+GLOW = "kls_glow"  # on each object of a placed LED: how bright it is (0: off), driven by its entry in the LED list
+OPENED = ("insides", "contacts", "cover", "light", "field", "substrate")  # what of a selected library part stays: all but its case
 WIRE = "kls_wire_fp_id"  # on a wire's objects (wires.py, solder.WIRE_FOOTPRINT): never cut, its jacket see-through
 WIRE_PIECE, PLUGGED = "kls_wire_piece", "housing"  # wires.PIECE, wires.HOUSING: a plugged housing's placed objects
 PLUG_WIRE = "kls_wire_plug"  # wires.PLUG: on a wire's conductor and jacket, it starts at a plugged housing's contact
@@ -376,6 +377,7 @@ def _open_selected_parts():
             obj[KEEP], obj[SEE_THROUGH] = keep, see
             obj[FOCUS] = (keep, see, 0.0)
             obj.update_tag()
+        _lit_stays(obj)
         if obj.get("kls_role") in ("case", "cover"):
             for slot in obj.material_slots:
                 _cull_back(slot.material, see_through)
@@ -384,6 +386,26 @@ def _open_selected_parts():
     if chosen and not board.in_snapshot:
         from . import highlight  # imports this module
         highlight.refresh_components()  # the boxes of opened parts go, and come back
+
+
+def _lit_stays(obj):
+    """An LED's lens or dome while it is lit: Transparent cases leaves it as it is, for the dome
+    is what one sees glow (faded, a lit LED looked off: only its die, a speck, was left).
+    Off, it fades as every cover does. FOCUS's second value takes this from a driver, so an LED
+    switched by keyframes follows in renders with no Python running per frame."""
+    if obj.get("kls_role") != "cover" or GLOW not in obj:
+        return
+    path = f'["{FOCUS}"]'
+    if obj.animation_data and obj.animation_data.drivers.find(path, index=1) is not None:
+        return
+    driver = obj.driver_add(path, 1).driver
+    driver.type = "SCRIPTED"
+    for name, key in (("see", SEE_THROUGH), ("glow", GLOW)):
+        variable = driver.variables.new()
+        variable.name, variable.type = name, "SINGLE_PROP"
+        variable.targets[0].id = obj
+        variable.targets[0].data_path = f'["{key}"]'
+    driver.expression = "0.0 if glow > 0.0 else see"  # (a simple expression: no script to allow)
 
 
 def _cull_back(material, see_through):

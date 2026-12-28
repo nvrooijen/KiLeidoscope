@@ -229,7 +229,7 @@ In the index, an end item is an entry under `ends` (API 2):
 
 A cable from a wire library takes a footprint's wires as its cores. Pick it in **Cable** on any of the footprint's wires: every wire of that footprint takes it. The wires become its cores in their pads' order (a number in a pad's name counted as a number: 1, 2, …, 10; A1, A2, …, A12, B1), take the cable's core size, and each runs from its way up into its core's place at the cable's mouth, then on through the cable to just short of its far end, one tube end to end.
 
-- **Where**: the cable starts where the first core's Length ends, on along the wires' Direction, upright, turned about its length so no wires cross on their way in. A core that crosses another on its way in bows over or under it. The other cores take the first core's Direction, and their own Length is locked: the first core's says where the cable starts.
+- **Where**: the cable starts where the first core's Length ends, on along the wires' Direction, upright, turned about its length so no wires cross on their way in. A core that crosses another on its way in bows over or under it: lifted (or lowered) just enough to clear it, level where they pass, easing in and out so its jacket never kinks. The other cores take the first core's Direction, and their own Length is locked: the first core's says where the cable starts.
 - **Cable length (mm)**: the cable's length from its mouth, one for all its wires; 0 for the cable's own.
 - **Colours**: each core takes the cable's colour for it, unless its Colour is set in the Wires tab or by a KiCad field. A core's colour can be striped: `white/orange` is white with an orange stripe that turns once round the wire every 12 mm.
 - **Pairs**: cores the cable twists in pairs twist round each other on their way in, and on through the cable at the cable's lay.
@@ -245,6 +245,8 @@ In the index, a cable is an entry under `cables` (API 3):
 | `cores` | How many wires it takes. 2 without |
 | `conductor`, `outside` | The board wires' conductor and insulation diameters |
 | `sizes` | Each core's own `[conductor, outside]`, in core order (API 8), as a USB cable's power cores are thicker than its data pair's. A core past the list takes `conductor` and `outside`. Optional |
+| `looks` | Each core's jacket look, in core order (API 11): the name of a look in the same library's `looks`, or `null` for none, as a coax's clear dielectric. A core's own Look in the Wires tab comes first. Optional |
+| `finish` | Its cores' conductors: `"bare"` (bare copper) or `"tinned"` (API 12). Its board wires take it as they take its sizes; the Wires tab shows it, not to be changed. Without it, each wire's own Finish. Optional |
 | `length` | The cable's length to start with. 150 without |
 | `colours` | Each core's colour: a name (`white`, `orange`, …), `#rrggbb`, or two striped (`white/orange`). Optional |
 | `pairs` | Cores twisted in pairs, `[{"cores": [1, 2], "lay": 15.0}, …]`, `lay` in mm a turn. Optional |
@@ -299,6 +301,7 @@ In the index, a housing is an entry under `housings` (API 5):
 - **Untwist** (API 9) is counted from the contacts, along each wire's way out, a rise and bend included. It ends short of where the pair joins the cable by at least the room the two need to come together there (4.4 times their outside, more when they move far) and half their lay to turn into their places; a longer one is cut back to that.
 - **A split pair** (API 9), with or without `untwist`, goes under the wires between its two when its cores lie lower in the cable than theirs, else over, as deep as clears them. Its straight run is cut back further where the S needs the room.
 - **X-ray** (API 8) opens a plugged housing as above: give its case and cover the roles `case` and `cover`, and its cable's sheath `jacket`.
+- **A contact's own end** (API 10), for a wire that ends unlike the others (a coax among plain wires, its shield soldered further back): its attach Empty may give `kls_wire_strip` and `kls_wire_jacket` (mm), used instead of the entry's `strip` and `jacket`. On an aimed housing's it may also give `kls_wire_step`, `[down, along]` (mm): from where the jacket ends, the bare conductor steps `down` (along the Empty's -Z; negative: up) over `along` of its way in a smooth S, then runs on to its tip at that level. `strip` counts along the way, the step included.
 
 ## A wire library from another add-on
 
@@ -315,7 +318,7 @@ def offer():
         wires.add_library("My cables", "/path/to/my_cables.blend")
 ```
 
-Check for the version your library's index needs. What each version added: 1 looks; 2 end items; 3 cables; 4 a cable's `Path`, along items; 5 housings; 6 a cable's board wires run on through it as its cores; 7 a housing's pad numbers as text, `aimed`, the mouth; 8 a plugged housing's insides kept in X-ray mode, a cable's `sizes`; 9 a housing's `untwist`, a split pair going over or under.
+Check for the version your library's index needs. What each version added: 1 looks; 2 end items; 3 cables; 4 a cable's `Path`, along items; 5 housings; 6 a cable's board wires run on through it as its cores; 7 a housing's pad numbers as text, `aimed`, the mouth; 8 a plugged housing's insides kept in X-ray mode, a cable's `sizes`; 9 a housing's `untwist`, a split pair going over or under; 10 a contact's own `kls_wire_strip`, `kls_wire_jacket` and `kls_wire_step`; 11 a cable's `looks`; 12 a cable's `finish`.
 
 | Name | What it is | API |
 |---|---|---|
@@ -329,7 +332,9 @@ Check for the version your library's index needs. What each version added: 1 loo
 | `ATTACH` | `"kls_wire_attach"`: on a cable model's Empty, its core's number; on a housing's (API 5), its pad's number | 3 |
 | `CORE` | `"kls_wire_core"`: on a cable model's object, the core whose colour it takes | 3 |
 | `MOUTH` | `"kls_wire_mouth"`: on a housing's Empty, where its cable starts | 7 |
-| `API_VERSION` | 9 in this version. Counts additions: a caller needing a later one checks for its version | 1 |
+| `STRIP`, `JACKET` | `"kls_wire_strip"`, `"kls_wire_jacket"`: on a housing's attach Empty, its wire's own `strip` and `jacket` | 10 |
+| `STEP` | `"kls_wire_step"`: on an aimed housing's attach Empty, its bare conductor's step `[down, along]` | 10 |
+| `API_VERSION` | 12 in this version. Counts additions: a caller needing a later one checks for its version | 1 |
 
 These calls and constants, and the index's keys, are kept stable across KiLeidoscope versions. Versions only add: what is listed here stays. The one exception is 6, which changed what a cable model holds: before it, a model drew its own cores (its `kls_wire_core` objects) and the board wires ended at its attach points; since then the board wires are its cores, so a model has none of its own. Nothing else in the add-on is meant for other add-ons. An add-on that registers before KiLeidoscope finds `None`. With `HOOK` set at the top of the module that has `offer()`, as above, KiLeidoscope calls that `offer()` itself when it starts; a render without a window ([studio guide](studio.md#rendering-every-camera-from-a-terminal)) needs this, as Blender runs no timers there. Call `offer` again later too (a timer, checking `has_library` first), for a KiLeidoscope that starts again.
 

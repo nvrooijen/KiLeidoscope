@@ -29,7 +29,7 @@ def pick(slot):
         return
     if boards[old].loaded:
         with using(old):
-            _release()
+            _release(keep_fold=True)
     state.pick(slot)
     if board.loaded:
         fold.invalidate()  # folds if flex mode is on for it
@@ -49,9 +49,13 @@ def follow():
             pick(found[0])
 
 
-def _release():
-    """The tools leave this board: no fold, no finding drawn (the one shown is kept)."""
-    fold.release()
+def _release(keep_fold=False):
+    """The tools leave this board: no finding drawn (the one shown is kept), and its fold kept
+    as it shows (`keep_fold`: another board picked, fold.park) or gone (fold.release)."""
+    if keep_fold:
+        fold.park()
+    else:
+        fold.release()
     shown = board.findings_shown
     findings_draw.clear()
     board.findings_shown = shown
@@ -67,6 +71,7 @@ def set_hidden(slot, hide):
         board.hidden = bool(hide)
         if board.collection is not None and not board.in_snapshot:
             board.collection.hide_viewport = board.collection.hide_render = board.hidden
+    _solder_follows()
     lighting.fit_to_boards()
     redraw_views()
 
@@ -77,6 +82,8 @@ def remove(slot):
     with using(slot):
         if slot == state.picked():
             _release()
+        else:
+            fold.drop_parked()  # its fold's node group with it
         live.links[slot].disconnect(leave=True)  # its bridge stops now: Open in Blender works again at once
         models.stop_following()
         cosmetics.stop_following()
@@ -89,8 +96,16 @@ def remove(slot):
         board.reset()
         board.pose, board.pose_of, board.hidden = None, "", False
     follow()
+    _solder_follows()
     lighting.fit_to_boards()
     redraw_views()
+
+
+def _solder_follows():
+    """A board shown, hidden or gone: solder on the others that rests on its pins or pads
+    follows (solder.boards_moved)."""
+    from . import solder  # it imports modules that import this one
+    solder.boards_moved()
 
 
 def _delete(collection):

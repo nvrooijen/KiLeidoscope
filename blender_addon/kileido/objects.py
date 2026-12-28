@@ -270,6 +270,13 @@ def set_modifier(obj, group, material, inputs=None):
     if group.name.startswith(("KLS_Tracks", "KLS_Fill_", "KLS_FillSingle")) and obj.get("kls_copper"):
         camera_rays_only(obj)
     modifier = obj.modifiers.get(group.name)
+    if modifier is None:  # a board saved with an older version of the group: swapped in place
+        base = group.name.rsplit("_v", 1)[0]
+        modifier = next((old for old in obj.modifiers
+                         if old.type == "NODES" and old.name != group.name and "_v" in old.name
+                         and old.name.rsplit("_v", 1)[0] == base), None)
+        if modifier is not None:
+            modifier.name = group.name
     if modifier is None:
         modifier = obj.modifiers.new(group.name, "NODES")
     modifier.node_group = group
