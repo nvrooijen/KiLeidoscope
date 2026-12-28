@@ -310,7 +310,7 @@ def _refresh():
                 continue
             obj["kls_reflowed_side"] = paste["kls_paste_side"]
             if show:
-                _build(paste, obj, parts)
+                _build(paste, obj, parts, named)
             _set_shown(obj, show)
         solid = [part for part in parts if part[8] != PADS_SIDE]  # another board's pads: no pin
         obj = named.get(owned_name(THT_NAME)) or (owned_object(THT_NAME) if show else None)
@@ -357,7 +357,7 @@ def _flat(needed=True):
 def build(paste, obj):
     """The reflowed solder of one side's apertures (`paste`, the printed paste) into `obj`."""
     with _flat():
-        _build(paste, obj, _parts())
+        _build(paste, obj, _parts(), {item.name: item for item in board.collection.all_objects})
 
 
 def build_through_hole(obj):
@@ -366,7 +366,7 @@ def build_through_hole(obj):
         _build_through_hole(obj, _parts(), {obj.name: obj for obj in board.collection.all_objects})
 
 
-def _build(paste, obj, parts):
+def _build(paste, obj, parts, named):
     """One side's apertures. A live edit (a footprint moved: its part and its pads'
     outlines) builds again only the apertures whose outline changed or that a changed part's
     box reaches; the others keep their solder, and the mesh keeps its faces when they are the
@@ -378,7 +378,8 @@ def _build(paste, obj, parts):
     matrix = np.array(poses.in_root(paste), dtype=np.float64)  # the board root's space, as the parts
     lows = np.array([part[3] for part in parts]).reshape(-1, 3)
     highs = np.array([part[4] for part in parts]).reshape(-1, 3)
-    apertures = _apertures(paste)
+    drills = _pad_drills(named, matrix)
+    apertures = _apertures(paste, drills)
     target = int(np.clip(POINT_BUDGET / max(len(apertures), 1), MIN_TARGET_POINTS, TARGET_POINTS))
     target -= target % TARGET_STEP  # a pad more or less rarely changes every aperture's grid
     volume_per_area = stencil_thickness() * SOLDER_FRACTION
@@ -395,7 +396,8 @@ def _build(paste, obj, parts):
     computed = revisited = 0
     for (pad_id, rings), outline, entry, kept_as_is in zip(apertures, outlines, previous, keep):
         if kept_as_is:
-            built.setdefault(entry["key"], entry["kept"])
+            if entry["kept"] is not None:
+                built.setdefault(entry["key"], entry["kept"])
             entries[pad_id] = entry
             continue
         revisited += 1
@@ -412,6 +414,8 @@ def _build(paste, obj, parts):
             if kept is not None:
                 kept = (kept[0] @ frame[:3, :3].T + frame[:3, 3], *kept[1:])
         built[key] = kept
+        if kept is not None and not kept[3] and pad_id in drills:
+            kept = None  # a drilled pad with no part on it (a mounting hole): bare, as its hole stays open
         back = np.linalg.inv(frame)
         entries[pad_id] = {"outline": outline, "low": low, "high": high, "key": key, "kept": kept,
                            "vertices": None if kept is None else kept[0] @ back[:3, :3].T + back[:3, 3]}
@@ -1015,12 +1019,38 @@ def _rings(obj):
             for start, end in zip(starts, ends) if end - start >= 2]
 
 
-def _apertures(paste):
-    """Each aperture's pad id and rings, [(pad id, [(points (n, 2) in metres, is_hole)])]."""
+def _apertures(paste, drills=None):
+    """Each aperture's pad id and rings, [(pad id, [(points (n, 2) in metres, is_hole)])].
+    `drills` (`_pad_drills`): a pad's own drill is a hole in its solder. KiCad's paste runs
+    across it (an SMT nut's or a mounting hole's pad), but solder does not span an open hole."""
     apertures = {}
     for pad_id, points, hole in _rings(paste):
         apertures.setdefault(pad_id, []).append((points, hole))
+    for pad_id, outline in (drills or {}).items():
+        rings = apertures.get(pad_id)
+        if rings is None:
+            continue
+        starts, ends = _segments(rings)
+        inside = _inside(outline, starts, ends)
+        if inside.all():
+            rings.append((outline, True))
+        elif not inside.any() and all(_in_ring(points, outline).all() for points, hole in rings if not hole):
+            del apertures[pad_id]  # all of it over the hole
     return list(apertures.items())
+
+
+def _pad_drills(named, matrix):
+    """Each pad's drill, plated or not: {pad id: its outline (n, 2)}, in the coordinates
+    `matrix` takes into the board root's space (the paste's)."""
+    back = np.linalg.inv(matrix)
+    found = {}
+    for drill in named.values():
+        if drill.get("kls_drill") and drill.get("kls_drill_size") and len(drill.data.vertices):
+            width, height = drill["kls_drill_size"]
+            outline = _drill_outline(np.array(drill.location[:2], dtype=np.float64), width, height,
+                                     drill.rotation_euler.z, drill.get("kls_drill_oval", False))
+            found[drill.get("kls_id")] = outline @ back[:2, :2].T + back[:2, 3]
+    return found
 
 
 def _segments(rings):
@@ -2261,6 +2291,26 @@ def pad_rings(obj):
     """Each pad's outline on one copper layer (`obj`, its pads object): {pad id: its
     largest outer ring (n, 2), in the object's coordinates} (wires.py's flat wires)."""
     return _pad_rings(obj)
+
+
+def on_pads(obj, xy, radius):
+    """Per disc (`xy`, `radius`), whether it reaches onto a pad of one copper layer (`obj`,
+    its pads object, or None), in the object's coordinates."""
+    found = np.zeros(len(xy), bool)
+    if obj is None or not len(xy):
+        return found
+    order = np.argsort(xy[:, 0])
+    across, widest = xy[order, 0], float(radius.max())
+    for _, ring, hole in _rings(obj):
+        if hole or len(ring) < 3:
+            continue
+        low, high = ring.min(axis=0), ring.max(axis=0)
+        near = order[np.searchsorted(across, low[0] - widest):np.searchsorted(across, high[0] + widest, "right")]
+        near = near[~found[near] & (xy[near, 1] >= low[1] - radius[near]) & (xy[near, 1] <= high[1] + radius[near])]
+        if len(near):
+            starts, ends = ring, np.roll(ring, -1, axis=0)
+            found[near] = _in_ring(xy[near], ring) | (_edge_distance(xy[near], starts, ends) < radius[near])
+    return found
 
 
 def _pad_rings(obj):
